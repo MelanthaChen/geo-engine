@@ -20,7 +20,7 @@ import { useProperty } from "@/contexts/PropertyContext";
 const navigationItems = [
   { label: "Dashboard", href: "/", icon: LayoutDashboard },
   { label: "Website Audit", href: "/audit", icon: FileSearch },
-  { label: "Teacher Pipeline", href: "/teacher-pipeline", icon: GraduationCap },
+  { label: "GEO Training Data", href: "/teacher-pipeline", icon: GraduationCap },
   { label: "Experiment Lab", href: "/experiments", icon: FlaskRound },
   { label: "GEO Predictor", href: "/predictor", icon: BrainCircuit },
   { label: "Social Media Track", href: "/content", icon: PenLine },
@@ -30,20 +30,21 @@ const navigationItems = [
   { label: "Settings", href: "/settings", icon: Settings },
 ];
 
-export function Sidebar() {
+export function Sidebar({ mobileOpen = false, onNavigate }: { mobileOpen?: boolean; onNavigate?: () => void } = {}) {
   const { activeProperty } = useProperty();
 
   return (
-    <aside className="fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950">
+    <aside aria-label="Main navigation" className={`fixed bottom-0 left-0 top-14 z-40 w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950 md:top-0 ${mobileOpen ? "flex" : "hidden md:flex"}`}>
       <div className="border-b border-zinc-800 p-4">
         <PropertySelector />
       </div>
 
-      <nav className="flex-1 space-y-1 px-3 py-5">
+      <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-5">
         {navigationItems.map((item) => (
           <NavLink
             key={item.href}
             to={item.href}
+            onClick={onNavigate}
             end={item.href === "/"}
             className={({ isActive }) =>
               [

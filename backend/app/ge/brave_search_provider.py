@@ -37,7 +37,7 @@ class BraveSearchProvider:
         self.result_count = result_count or settings.BRAVE_SEARCH_RESULT_COUNT
         self.timeout_seconds = timeout_seconds
 
-    def search(self, query: str, top_k: int = 5) -> list[RetrievedDocument]:
+    def search(self, query: str, top_k: int = 5, *, hydrate: bool = True, language: str = "en") -> list[RetrievedDocument]:
         if not self.api_key:
             raise BraveRetrievalError("Brave Search API is not configured.")
 
@@ -53,7 +53,7 @@ class BraveSearchProvider:
                     "q": query,
                     "count": count,
                     "country": "US",
-                    "search_lang": "en",
+                    "search_lang": language,
                 },
                 timeout=self.timeout_seconds,
             )
@@ -106,11 +106,14 @@ class BraveSearchProvider:
         documents = []
         for row in rows[:count]:
             rank = row["rank"]
-            page = extract_page(
-                fetch_page(row["url"], timeout_seconds=self.timeout_seconds)
-            )
-            plain_text = page.body_text if page.status_code and 200 <= page.status_code < 300 else ""
-            if not plain_text:
+            page = None
+            plain_text = ""
+            if hydrate:
+                page = extract_page(
+                    fetch_page(row["url"], timeout_seconds=self.timeout_seconds)
+                )
+                plain_text = page.body_text if page.status_code and 200 <= page.status_code < 300 else ""
+            if hydrate and not plain_text:
                 logger.warning(
                     "[BRAVE RETRIEVAL] Page content unavailable rank=%s url=%s",
                     rank,
@@ -126,7 +129,7 @@ class BraveSearchProvider:
                     retrieval_provider=self.provider_id,
                     retrieved_at=retrieved_at,
                     content_sha256=(
-                        page.content_sha256
+                        (page.content_sha256 if page else None)
                         or (
                             hashlib.sha256(plain_text.encode("utf-8")).hexdigest()
                             if plain_text else None

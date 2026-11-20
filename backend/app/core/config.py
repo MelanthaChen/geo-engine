@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     DEMO_TARGET_URL: str | None = None
     FRONTEND_ORIGINS: str | None = None
     GITHUB_TOKEN: str | None = None
+    GEO_TRAINING_COLLECTION_ENABLED: bool = False
     SEARCH_PROVIDER: str = "exa"
     EXA_API_KEY: str | None = None
     EXA_SEARCH_RESULT_COUNT: int = 10

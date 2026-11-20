@@ -1,0 +1,73 @@
+{
+  "dataset_version": "33f789e1-f17b-44f0-9971-d05c023b668c",
+  "observed_patterns_by_rank": {
+    "2": {
+      "records": 3,
+      "extracted": 3,
+      "with_faq": 3,
+      "with_schema": 3,
+      "with_named_author": 3,
+      "with_reference_links": 3,
+      "mean_query_token_coverage": 0.7023809523809524
+    }
+  },
+  "pattern_interpretation": "Query-result weighted descriptive counts, not causal rank explanations. Repeated URLs can contribute multiple observations.",
+  "schema": {
+    "schema_version": "geo-observations-v1",
+    "fields": {
+      "source_mode": "observational_web or fixture",
+      "record_id": "integer",
+      "dataset_id": "collection UUID",
+      "query": "text and generation metadata",
+      "retrieval": "original provider result: rank, URL, title, snippet, timestamp, parameters",
+      "snapshot": "immutable raw HTML, extracted content, source policy and hashes; may be unavailable",
+      "analysis": "observed feature proxies; unreviewed label with null confidence",
+      "processed_at": "UTC timestamp",
+      "record_sha256": "SHA256 of canonical record excluding this field"
+    },
+    "csv": "Nested values are JSON strings. Spreadsheet formula prefixes are escaped with an apostrophe.",
+    "label_policy": "Search ranks are observations, not AI citations, causal effects or ground-truth GEO labels."
+  },
+  "config": {
+    "topic": "solar panels",
+    "query_count": 3,
+    "language": "en",
+    "categories": [],
+    "intents": [
+      "informational",
+      "comparison",
+      "commercial",
+      "how_to",
+      "troubleshooting"
+    ],
+    "seed_questions": [],
+    "provider": "exa",
+    "top_k": 5,
+    "max_search_calls": 3,
+    "delay_seconds": 2,
+    "allowed_domains": [],
+    "blocked_domains": [],
+    "source_terms_reviewed": false
+  },
+  "generation_policy": "geo-questions-v1",
+  "record_count": 3,
+  "records_sha256": "9729dcab0290a9723c9737024fef7fe78fea1c84ce4ae8ce783962ab5d715bae",
+  "order": "record_id ascending",
+  "quality": {
+    "extracted": 3,
+    "unavailable_or_empty": 0,
+    "unreviewed_labels": 3,
+    "supervised_ground_truth_labels": 0,
+    "searches": {
+      "collected": 3
+    }
+  },
+  "provenance": {
+    "dataset_id": "b6c2f590-6d33-401b-b84e-7659b342b64f",
+    "collection_created_at": "2026-11-20T05:55:03.793191",
+    "source_mode": "fixture",
+    "experiment_ids": [],
+    "calls_dispatched": 3
+  },
+  "deduplication": "Questions normalized within job; normalized URLs captured once per job. Split datasets by URL/content hash to avoid leakage."
+}

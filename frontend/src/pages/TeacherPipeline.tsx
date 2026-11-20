@@ -1,3 +1,4 @@
+import { TrainingDataCollection } from "@/pages/TrainingDataCollection";
 import { useEffect, useState, type ReactNode } from "react";
 import { Database, Download, FlaskConical, GitBranch, ShieldCheck } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
@@ -11,7 +12,7 @@ import { useProperty } from "@/contexts/PropertyContext";
 import { TermHelp } from "@/components/TermHelp";
 import { strategyTermKey } from "@/data/terminology";
 
-export function TeacherPipelinePage() {
+function ControlledTeacherPipelinePage() {
   const [status, setStatus] = useState<TeacherPipelineStatus | null>(null);
   const [samples, setSamples] = useState<TeacherSample[]>([]);
   const [error, setError] = useState("");
@@ -231,4 +232,17 @@ function InfoCard({ icon: Icon, title, value, detail }: { icon: typeof Database;
 
 function EvidenceProgress({ label, value, total }: { label: string; value: number; total: number }) {
   return <div className="rounded-lg border border-zinc-800 bg-black p-4"><p className="text-xs text-zinc-500">{label}</p><p className="mt-2 text-xl font-semibold text-zinc-100">{value} / {total}</p></div>;
+}
+
+// Extend the existing dataset workflow and keep experiment deep links intact.
+export function TeacherPipelinePage() {
+  const [params, setParams] = useSearchParams();
+  const controlled = params.get("tab") === "teacher" || params.has("audit_id");
+  return <div className="space-y-6">
+    <nav aria-label="Training data workflow" className="flex flex-wrap gap-2">
+      <Button variant={controlled ? "outline" : "default"} onClick={() => setParams({tab: "collection"})}>Web collection</Button>
+      <Button variant={controlled ? "default" : "outline"} onClick={() => setParams({tab: "teacher"})}>Controlled teacher datasets</Button>
+    </nav>
+    {controlled ? <ControlledTeacherPipelinePage /> : <TrainingDataCollection />}
+  </div>;
 }
