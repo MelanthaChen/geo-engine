@@ -107,3 +107,9 @@ event.listen(CollectionQuestion, "before_update", preserve_query_identity)
 event.listen(CollectionQuestion, "before_delete", immutable)
 event.listen(CollectionJob, "before_update", preserve_job_configuration)
 event.listen(CollectionJob, "before_delete", immutable)
+
+
+class CollectionOriginState(Base):
+    __tablename__ = "geo_collection_origin_state"
+    origin = Column(String(512), primary_key=True)
+    cooldown_until = Column(DateTime(timezone=True), nullable=False)

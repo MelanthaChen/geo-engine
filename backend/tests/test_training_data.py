@@ -69,7 +69,8 @@ def fetcher(conf=None, *, robots=b"User-agent: *\nAllow: /", headers=None, statu
         if url.endswith("/robots.txt"):
             return 200, {}, robots
         return status, headers or {"Content-Type": "text/html"}, HTML
-    instance = PolicyFetcher(conf or config(), get=get, sleep=lambda _: None)
+    instance = PolicyFetcher(conf or config(), get=get, sleep=lambda _: None,
+                             persist_cooldown=lambda *_: None, load_cooldown=lambda *_: 0)
     instance.requests = requests
     return instance
 
@@ -235,6 +236,7 @@ def client_for(db):
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[__import__("app.training_data.router", fromlist=["require_training_auth"]).require_training_auth] = lambda: None
     return TestClient(app)
 
 
@@ -317,6 +319,20 @@ def test_api_live_gate_terms_idempotence_and_pause_resume(db):
         assert drain.call_count == 3
 
 
+def test_collection_routes_require_configured_bearer_token(monkeypatch):
+    from fastapi import Depends
+    import app.training_data.router as router_module
+    app = FastAPI()
+    app.add_api_route("/protected", lambda: {"ok": True}, dependencies=[Depends(router_module.require_training_auth)])
+    client = TestClient(app)
+    monkeypatch.setenv("GEO_ENGINE_HANDOFF_TOKEN", "test-session-secret")
+    assert client.get("/protected").status_code == 401
+    assert client.get("/protected", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/protected", headers={"Authorization": "Bearer test-session-secret"}).json() == {"ok": True}
+    monkeypatch.delenv("GEO_ENGINE_HANDOFF_TOKEN")
+    assert client.get("/protected", headers={"Authorization": "Bearer test-session-secret"}).status_code == 401
+
+
 def test_worker_disabled_never_opens_database():
     from app.training_data import worker
     with patch.object(worker.settings, "GEO_TRAINING_COLLECTION_ENABLED", False), patch.object(worker, "engine") as engine:
@@ -325,7 +341,8 @@ def test_worker_disabled_never_opens_database():
 
 
 def test_robots_failure_and_source_rate_delay():
-    denied = PolicyFetcher(config(), get=lambda _: (503, {}, b"Unavailable"), sleep=lambda _: None)
+    denied = PolicyFetcher(config(), get=lambda _: (503, {}, b"Unavailable"), sleep=lambda _: None,
+                           load_cooldown=lambda *_: 0, persist_cooldown=lambda *_: None)
     assert "denied" in denied.capture("https://example.org")["error"]
     slept = []
     def get(url):
@@ -333,7 +350,8 @@ def test_robots_failure_and_source_rate_delay():
             return 200, {}, b"User-agent: *\nCrawl-delay: 8\nAllow: /"
         return 200, {"Content-Type": "text/html"}, HTML
     with patch("app.training_data.extraction.time.monotonic", return_value=100):
-        evidence = PolicyFetcher(config(), get=get, sleep=slept.append).capture("https://example.org")
+        evidence = PolicyFetcher(config(), get=get, sleep=slept.append,
+                                 load_cooldown=lambda *_: 0, persist_cooldown=lambda *_: None).capture("https://example.org")
     assert evidence["status"] == "extracted"
     assert slept[-1] == 8
 
@@ -382,3 +400,74 @@ def test_large_record_export_is_batched_and_version_hash_matches(db):
         count += 1
     assert count == 1203
     assert digest.hexdigest() == version.manifest["records_sha256"]
+
+
+def test_retry_after_blocks_followup_origin_request_with_injected_clock():
+    clock=[100.0]; requests=[]; persisted=[]
+    def get(url):
+        requests.append((url,clock[0]))
+        if url.endswith("robots.txt"): return 200,{},b"User-agent: *\nAllow: /"
+        if url.endswith("/first"): return 429,{"Retry-After":"30"},b""
+        return 200,{"Content-Type":"text/html"},HTML
+    def sleep(seconds): clock[0]+=seconds
+    cooldowns={}
+    cfg=config(delay_seconds=1)
+    f=PolicyFetcher(cfg,get=get,sleep=sleep,clock=lambda:clock[0],cooldowns=cooldowns,
+                    load_cooldown=lambda *_: 0,
+                    persist_cooldown=lambda origin,deadline:persisted.append((origin,deadline)))
+    f.capture("https://example.org/first")
+    clock[0]+=2
+    f.capture("https://example.org/second")
+    second=next(t for url,t in requests if url.endswith("/second"))
+    assert second >= 130
+    assert persisted and persisted[0][1] >= 130
+
+
+def test_retry_after_http_date_and_cooldown_bound_are_deterministic():
+    assert PolicyFetcher.retry_after({"Retry-After": "Thu, 01 Jan 1970 00:02:10 GMT"}, 100) == 130
+    assert PolicyFetcher.retry_after({"Retry-After": "999999"}, 100) == 86500
+    assert PolicyFetcher.retry_after({"Retry-After": "invalid"}, 100) is None
+
+
+def test_host_canonicalization_blocks_trailing_dot_case_and_idna():
+    from app.training_data.extraction import canonical_host
+    assert canonical_host("EXAMPLE.ORG.")=="example.org"
+    assert canonical_host("bücher.example.")==canonical_host("xn--bcher-kva.example")
+    assert canonical_host("faß.example")==canonical_host("xn--fa-hia.example")
+    for blocked, url in [("example.org","https://example.org./x"),("example.org","https://EXAMPLE.ORG/x"),("bücher.example","https://xn--bcher-kva.example/x")]:
+        f=fetcher(config(blocked_domains=[blocked]))
+        result=f.capture(url)
+        assert result["status"]=="unavailable" and "excluded" in result["error"]
+        assert not f.requests
+
+
+def test_redirect_is_never_followed_and_external_redirect_is_checked():
+    calls=[]
+    def get(url):
+        calls.append(url)
+        return (200,{},b"User-agent: *\nAllow: /") if url.endswith("robots.txt") else (302,{"Location":"https://other.example/path"},b"")
+    f=PolicyFetcher(config(allowed_domains=["example.org"]),get=get,sleep=lambda _:None,
+                    load_cooldown=lambda *_:0,persist_cooldown=lambda *_:None)
+    result=f.capture("https://example.org/path")
+    assert "Redirect destination excluded" in result["error"]
+    assert len(calls)==2
+
+
+def test_redirect_to_blocked_trailing_dot_domain_is_rejected():
+    calls=[]
+    def get(url):
+        calls.append(url)
+        return (200,{},b"User-agent: *\nAllow: /") if url.endswith("robots.txt") else (302,{"Location":"https://BLOCKED.example.org./path"},b"")
+    f=PolicyFetcher(config(blocked_domains=["example.org"]),get=get,sleep=lambda _:None,
+                    load_cooldown=lambda *_:0,persist_cooldown=lambda *_:None)
+    result=f.capture("https://allowed.example/path")
+    assert "Redirect destination excluded" in result["error"]
+    assert len(calls)==2
+
+
+def test_naive_datetime_is_documented_utc_and_stable():
+    from app.training_data.service import canonical_datetime, canonicalize_timestamps
+    from datetime import datetime, timezone, timedelta
+    assert canonical_datetime(datetime(2026,1,1))=="2026-01-01T00:00:00Z"
+    assert canonical_datetime(datetime(2026,1,1,5,tzinfo=timezone(timedelta(hours=-5))))=="2026-01-01T10:00:00Z"
+    assert canonicalize_timestamps({"generated_at": "2026-01-01T00:00:00"}) == {"generated_at": "2026-01-01T00:00:00Z"}

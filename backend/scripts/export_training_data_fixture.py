@@ -34,7 +34,10 @@ def build(db):
     def get(url):
         return (200, {}, b"User-agent: *\nAllow: /") if url.endswith("/robots.txt") else (200, {"Content-Type": "text/html"}, html)
     job = create_job(db, config)
-    process_job(db, job.id, provider=OfflineFixtureSearch(), fetcher=PolicyFetcher(config, get=get, sleep=lambda _: None), sleep=lambda _: None)
+    process_job(db, job.id, provider=OfflineFixtureSearch(), fetcher=PolicyFetcher(
+        config, get=get, sleep=lambda _: None, load_cooldown=lambda _: 0,
+        persist_cooldown=lambda *_: None,
+    ), sleep=lambda _: None)
     return db.query(CollectionVersion).filter_by(job_id=job.id).one()
 
 

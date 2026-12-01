@@ -10,7 +10,7 @@ from sqlalchemy import text
 from app.core.config import settings
 from app.core.database import SessionLocal, engine
 from app.training_data.extraction import PolicyFetcher
-from app.training_data.models import CollectionJob
+from app.training_data.models import CollectionJob, CollectionVersion
 from app.training_data.queries import CollectionConfig
 from app.training_data.service import process_job, search_provider
 
@@ -32,6 +32,8 @@ def drain_queue():
                 with SessionLocal() as db:
                     while True:
                         job = db.query(CollectionJob).filter(CollectionJob.status.in_(["queued", "running"])).order_by(CollectionJob.created_at).first()
+                        if job is None:
+                            job = db.query(CollectionJob).outerjoin(CollectionVersion, CollectionVersion.job_id == CollectionJob.id).filter(CollectionJob.status == "completed", CollectionVersion.id.is_(None)).order_by(CollectionJob.created_at).first()
                         if job is None:
                             break
                         config = CollectionConfig(**job.config)

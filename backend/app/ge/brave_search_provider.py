@@ -41,7 +41,8 @@ class BraveSearchProvider:
         if not self.api_key:
             raise BraveRetrievalError("Brave Search API is not configured.")
 
-        count = min(20, self.result_count)
+        requested_count = min(20, self.result_count)
+        count = requested_count
         try:
             response = requests.get(
                 self.endpoint,
@@ -93,6 +94,12 @@ class BraveSearchProvider:
                 "title": str(item.get("title") or item.get("url") or "").strip(),
                 "url": str(item.get("url") or "").strip(),
                 "snippet": str(item.get("description") or "").strip(),
+                "provider_metadata": {
+                    "requested_count": count,
+                    "retained_top_k": top_k,
+                    "country": "US",
+                    "search_lang": language,
+                },
             }
             for rank, item in enumerate(results, start=1)
             if str(item.get("url") or "").strip()
@@ -127,6 +134,7 @@ class BraveSearchProvider:
                     plain_text=plain_text,
                     snippet=row["snippet"],
                     retrieval_provider=self.provider_id,
+                    provider_metadata=row["provider_metadata"],
                     retrieved_at=retrieved_at,
                     content_sha256=(
                         (page.content_sha256 if page else None)

@@ -33,7 +33,7 @@ cd backend
 python -m alembic upgrade head
 ```
 
-Revision `20261120_0030` follows the committed baseline's `20260927_0028`. The original dirty checkout contained an uncommitted Outreach revision `20261027_0029`, deliberately excluded. If both branches are integrated later, reconcile the Alembic heads there; do not overwrite either migration or apply this branch to an unknown newer revision.
+Revision `20261120_0030` follows the committed baseline's `20260927_0028`; `20261201_0031` adds persistent origin cooldown state. This branch's graph has one head, `20261201_0031`. The separate experiment-provenance branch has migration `20261119_0030` on top of Outreach revision `20261027_0029`, which is absent here. Do not combine those graphs or run `upgrade head` against a shared deployment until that dependency is resolved without changing Outreach migrations/tables.
 
 When live collection is explicitly authorized, configure an existing search provider and enable the gate. The API starts a queue poller that recovers queued/running jobs at startup and every five seconds. Background tasks also wake it after enqueue/resume. PostgreSQL advisory locking serializes collectors across API processes; SQLite is for single-process local tests only. No Redis, Celery or new paid service is needed. To explicitly drain the queue:
 
@@ -46,11 +46,15 @@ Dispatch markers and call-budget reservations commit atomically before paid sear
 
 Pause takes effect between operations; an in-flight operation may finish. Paused/failed/completed jobs can be sealed; completion seals automatically. Identical configurations reuse the existing job. Different configurations may retrieve overlapping questions again; this is not a cross-collection paid-request cache or refresh scheduler.
 
-Routes under `/api/v1/training-data` provide overview, preview, jobs, pause/resume, paginated questions/records/versions, individual evidence, version sealing and exports. Explorer lists omit large snapshots and fetch details on demand. Collection inherits the application's existing access controls.
+Routes under `/api/v1/training-data` provide overview, preview, jobs, pause/resume, paginated questions/records/versions, individual evidence, version sealing and exports. Explorer lists omit large snapshots and fetch details on demand. Every route requires `GEO_ENGINE_HANDOFF_TOKEN` as a Bearer token or integration-compatible `X-GEO-Engine-Handoff-Token`. The current browser UI does not provide a token-entry flow; a trusted proxy must inject an authorized token, or a session-authenticated UI bridge must be implemented before browser use. Keep collection disabled until that access path is verified.
 
 ## Offline samples
 
 The [JSONL](examples/geo_collection_sample.jsonl), [CSV](examples/geo_collection_sample.csv) and [manifest](examples/geo_collection_sample.manifest.json) contain three **synthetic fixture records**. `source_mode=fixture`, the fixture provider and explicit metadata distinguish test ranks from measured rankings. These demonstrate import shape, not real training observations.
+
+## Current data inventory
+
+No collection database is bundled with this worktree, so there are zero verified real observations and zero sealed real collection versions available in this checkout. The three rows in the sample JSONL are fixtures. The legacy `backend/experiment_dataset/geo_bench/test.jsonl` has 1,000 query/source/tag rows, but it is not the collection schema: it has no retrieval timestamps, review labels, dataset version, collection manifest or record hashes. Treat it as legacy research material requiring source/license and provenance review, not as a ready supervised training set. A separate one-row predictor example is illustrative only.
 
 Regenerate using an in-memory database and no network:
 
@@ -77,20 +81,19 @@ with open("geo_collection_sample.jsonl", encoding="utf-8") as source:
 
 | Check | Result |
 |---|---|
-| New backend/SQLite/PostgreSQL tests | 24 passed: deduplication, recovery, budgets, robots/HTTP restrictions, destination pinning, extraction, immutable persistence, versioning, digest verification, 2,000-question and 1,203-record pagination |
+| Collection PostgreSQL regressions | 4 passed: immutability/streaming, restart sealing, UTC/New York hash and export equality, persisted 429 and robots delay, concurrent idempotence/queue lock |
 | Complete frontend suite | 33 passed, including five new collection workflow/sidebar tests |
 | TypeScript and production Vite build | Passed; existing large-bundle and Browserslist-age warnings remain |
 | ESLint on changed workflow components/API | Passed |
-| PostgreSQL clean migration replay | Entire history through `20261120_0030` passed on isolated local PostgreSQL 16 |
+| PostgreSQL clean migration replay | Collection migration and cooldown migration passed on isolated local PostgreSQL 16 |
 | Migration on isolated empty schemas | Passed; unique job races and cross-connection advisory locking tested |
 | Desktop/mobile Playwright smoke | Rendered at 1440 px and 390 px; explorer, exports and mobile navigation passed; no browser errors or horizontal overflow |
-| Broad backend regression run | 202 passed, 8 failed. All eight failures reproduced on untouched `f419a9f` (183 passed, same eight failures). Five additional collection tests were subsequently added and passed. |
+| Broad backend regression run | Current: 213 passed, 7 failed, 4 skipped. Untouched `e050ee3`: 206 passed, the same 7 failed, 2 skipped. The additional passes are feature regressions; PostgreSQL tests are opt-in and run separately. |
 
-The eight baseline failures concern audit-less teacher context fixtures, teacher target/fingerprint expectations, teacher grouping/eligibility, and a GEO Bench download blocked by the offline policy:
+The seven backend baseline failures concern audit-less teacher context fixtures, teacher target/fingerprint expectations, and teacher grouping/eligibility:
 
 - `test_brave_search_provider.py::test_generic_provider_freezes_once_per_context_and_records_injected_target`
 - `test_brave_search_provider.py::test_target_provenance_records_real_provider_result`
-- `test_experiment_research_core.py::PaperMethodValidationTests::test_geo_bench_uses_published_suggested_source`
 - `test_teacher_dataset_integrity.py::test_dataset_membership_grouping_is_keyed_by_context_not_sample_id`
 - `test_teacher_distinct_contexts.py::test_one_hundred_samples_means_one_hundred_unique_queries_and_contexts`
 - `test_teacher_distinct_contexts.py::test_frozen_context_preserves_one_ordered_source_set`
@@ -113,3 +116,13 @@ Screenshots: `verification_artifacts/training_data/desktop.png` and `mobile.png`
 ## Remaining research work
 
 A custom model still needs reviewed target labels or controlled experiment outcomes, a sampling protocol, source-license assessment, leakage-safe splits, an objective, training implementation, evaluation and artifact/version management. Template questions are synthetic and do not establish real demand. Current languages are English/Spanish; deduplication uses normalized lexical identity, not semantic equivalence. Capture is serial and conservative: HTTP sites, redirects, JavaScript-only content and restricted pages may remain unavailable. Corpus storage planning, retention review, a high-throughput worker fleet and multilingual semantic relevance models remain future work.
+
+## Reliability and access-control update
+
+Collection routes now require the existing `GEO_ENGINE_HANDOFF_TOKEN` as a Bearer token (or the integration-compatible `X-GEO-Engine-Handoff-Token` header). Configure that secret in the authorized client before using collection routes; do not enable live collection on a publicly reachable unauthenticated service.
+
+Origin cooldowns from HTTP 429 responses are stored in `geo_collection_origin_state`, restored across jobs and restarts, and enforced by the globally serialized PostgreSQL collector. `Retry-After` accepts seconds or an HTTP date, capped at 24 hours; absent/invalid values use a 60-second cooldown. Injected clock/sleep hooks make timing tests deterministic. Robots crawl-delay is persisted as the next allowed origin request time, including follow-up robots requests after a completed page fetch. Redirects remain disabled; destinations are normalized and checked before a redirect is rejected.
+
+Host matching removes a trailing dot, lowercases, and converts IDNA names to ASCII before allow/block checks. Record, retrieval, snapshot and manifest timestamps use UTC `Z`; naive historical/synthetic timestamp values are explicitly interpreted as UTC. The manifest hash excludes its own `manifest_sha256` field; record and manifest hashes, exports and sealed-version fingerprints are deterministic across PostgreSQL session time zones. A completed job without a version is retried for sealing by the worker, with no provider calls. Existing sealed records remain immutable.
+
+Brave records now carry requested count, retained Top-K, country and language in provider metadata. Search rank values remain the provider's original positions.

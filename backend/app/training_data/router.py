@@ -1,6 +1,8 @@
 from typing import Literal
+import hmac
+import os
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -13,7 +15,18 @@ from app.training_data.models import (CollectionJob as Job, CollectionQuestion a
 from app.training_data.queries import CollectionConfig
 from app.training_data.worker import drain_queue
 
-router = APIRouter(prefix="/api/v1/training-data", tags=["GEO Training Data"])
+def require_training_auth(
+    authorization: str | None = Header(default=None),
+    handoff_token: str | None = Header(default=None, alias="X-GEO-Engine-Handoff-Token"),
+):
+    expected = os.environ.get("GEO_ENGINE_HANDOFF_TOKEN", "")
+    supplied = authorization or handoff_token or ""
+    if supplied.lower().startswith("bearer "):
+        supplied = supplied[7:].strip()
+    if not expected or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(401, "authenticated GEO research token required")
+
+router = APIRouter(prefix="/api/v1/training-data", tags=["GEO Training Data"], dependencies=[Depends(require_training_auth)])
 
 
 def require_job(db, job_id):

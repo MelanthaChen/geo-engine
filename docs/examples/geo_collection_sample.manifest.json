@@ -1,5 +1,5 @@
 {
-  "dataset_version": "33f789e1-f17b-44f0-9971-d05c023b668c",
+  "dataset_version": "e090f3dc-d34d-4f3f-abc7-e7a090912b1f",
   "observed_patterns_by_rank": {
     "2": {
       "records": 3,
@@ -26,6 +26,7 @@
       "record_sha256": "SHA256 of canonical record excluding this field"
     },
     "csv": "Nested values are JSON strings. Spreadsheet formula prefixes are escaped with an apostrophe.",
+    "manifest_hash_policy": "manifest_sha256 is SHA-256 of canonical manifest JSON with its own field omitted.",
     "label_policy": "Search ranks are observations, not AI citations, causal effects or ground-truth GEO labels."
   },
   "config": {
@@ -51,7 +52,7 @@
   },
   "generation_policy": "geo-questions-v1",
   "record_count": 3,
-  "records_sha256": "9729dcab0290a9723c9737024fef7fe78fea1c84ce4ae8ce783962ab5d715bae",
+  "records_sha256": "cad0e41ffdd8b2f3474c62b942cdd4117fbfe8614e8cb8ea75c489c6e3479cca",
   "order": "record_id ascending",
   "quality": {
     "extracted": 3,
@@ -63,11 +64,12 @@
     }
   },
   "provenance": {
-    "dataset_id": "b6c2f590-6d33-401b-b84e-7659b342b64f",
-    "collection_created_at": "2026-11-20T05:55:03.793191",
+    "dataset_id": "ddea6ca0-a33f-4afa-a7bf-9cf56160f2e3",
+    "collection_created_at": "2026-12-01T19:26:29.685447Z",
     "source_mode": "fixture",
     "experiment_ids": [],
     "calls_dispatched": 3
   },
-  "deduplication": "Questions normalized within job; normalized URLs captured once per job. Split datasets by URL/content hash to avoid leakage."
+  "deduplication": "Questions normalized within job; normalized URLs captured once per job. Split datasets by URL/content hash to avoid leakage.",
+  "manifest_sha256": "aabb6564714d94da461e84126a74cdfcedcc2426454def09aed6ce2eb8e33a3a"
 }

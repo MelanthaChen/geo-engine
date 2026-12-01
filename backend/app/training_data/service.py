@@ -30,6 +30,7 @@ SCHEMA = {
         "analysis": "observed feature proxies; unreviewed label with null confidence",
         "processed_at": "UTC timestamp", "record_sha256": "SHA256 of canonical record excluding this field"},
     "csv": "Nested values are JSON strings. Spreadsheet formula prefixes are escaped with an apostrophe.",
+    "manifest_hash_policy": "manifest_sha256 is SHA-256 of canonical manifest JSON with its own field omitted.",
     "label_policy": "Search ranks are observations, not AI citations, causal effects or ground-truth GEO labels.",
 }
 
@@ -44,7 +45,9 @@ def provider_options():
 
 def retrieval_parameters(config):
     if config.provider == "brave":
-        return {"count": config.top_k, "country": "US", "search_lang": config.language}
+        return {"count": min(20, settings.BRAVE_SEARCH_RESULT_COUNT), "country": "US",
+                "search_lang": config.language, "requested_count": min(20, settings.BRAVE_SEARCH_RESULT_COUNT),
+                "retained_top_k": config.top_k}
     if config.provider == "exa":
         return {"numResults": config.top_k, "type": "auto", "language_filter": None}
     return {"num": config.top_k, "lr": f"lang_{config.language}", "search_engine_id": settings.GOOGLE_SEARCH_ENGINE_ID}
@@ -134,7 +137,10 @@ def process_job(db, job_id, *, provider, fetcher, sleep=time.sleep):
     are NEVER dispatched again, even on explicit safe retry.
     """
     job = db.get(Job, job_id)
-    if job.status not in {"queued", "running"}:
+    if job.status not in {"queued", "running", "completed"}:
+        return
+    if job.status == "completed":
+        if not db.query(Version).filter_by(job_id=job_id).first(): seal_version(db, job_id)
         return
     config = CollectionConfig(**job.config)
     db.query(Question).filter_by(job_id=job_id, status="requesting").update({
@@ -234,6 +240,8 @@ def process_job(db, job_id, *, provider, fetcher, sleep=time.sleep):
     except Exception as exc:
         db.rollback()
         job = db.get(Job, job_id)
+        if job.status == "completed":
+            raise
         if job.status != "paused":
             job.status = "failed"
         job.error = f"Processing interrupted ({type(exc).__name__}); safe retry resumes committed checkpoints."
@@ -259,16 +267,39 @@ def serialize_job(db, job):
             "question_counts": counts, "processed_records": processed, "search_results": results}
 
 
+def canonical_datetime(value):
+    from datetime import datetime, timezone
+    if value is None: return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    if value.tzinfo is None: value=value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def canonicalize_timestamps(value, key=None):
+    if isinstance(value, dict):
+        return {name: canonicalize_timestamps(item, name) for name, item in value.items()}
+    if isinstance(value, list):
+        return [canonicalize_timestamps(item) for item in value]
+    if key and (key.endswith("_at") or key.endswith("_timestamp")):
+        return canonical_datetime(value)
+    return value
+
+
 def record_payload(db, record):
     result = db.get(Result, record.result_id)
     question = db.get(Question, result.question_id)
     snapshot = db.get(Snapshot, record.snapshot_id)
     payload = {"schema_version": SCHEMA["schema_version"],
         "source_mode": "fixture" if (result.evidence.get("provider_metadata") or {}).get("fixture") else "observational_web", "record_id": record.id, "dataset_id": record.job_id,
-        "query": {"id": question.id, "text": question.text, "generation": question.generation},
-        "retrieval": {"id": result.id, **result.evidence, "normalized_url": result.url},
-        "snapshot": {"id": snapshot.id, "evidence_sha256": snapshot.content_hash, **snapshot.evidence},
-        "analysis": record.analysis, "processed_at": record.created_at.isoformat()}
+        "query": {"id": question.id, "text": question.text,
+                  "generation": canonicalize_timestamps(question.generation)},
+        "retrieval": canonicalize_timestamps({"id": result.id, **result.evidence, "normalized_url": result.url}),
+        "snapshot": canonicalize_timestamps({"id": snapshot.id, "evidence_sha256": snapshot.content_hash, **snapshot.evidence}),
+        "analysis": record.analysis, "processed_at": canonical_datetime(record.created_at)}
     payload["record_sha256"] = provenance_hash(payload)
     return payload
 
@@ -322,9 +353,10 @@ def seal_version(db, job_id):
         "quality": {"extracted": extracted, "unavailable_or_empty": count - extracted,
                     "unreviewed_labels": count, "supervised_ground_truth_labels": 0,
                     "searches": dict(db.query(Question.status, func.count(Question.id)).filter_by(job_id=job_id).group_by(Question.status).all())},
-        "provenance": {"dataset_id": job_id, "collection_created_at": job.created_at.isoformat(),
+        "provenance": {"dataset_id": job_id, "collection_created_at": canonical_datetime(job.created_at),
                        "source_mode": "fixture" if fixtures and fixtures == count else "mixed" if fixtures else "observational_web", "experiment_ids": [], "calls_dispatched": job.calls_used},
         "deduplication": "Questions normalized within job; normalized URLs captured once per job. Split datasets by URL/content hash to avoid leakage."}
+    manifest["manifest_sha256"] = provenance_hash(manifest)
     version = Version(id=uid(), job_id=job_id, fingerprint=fingerprint, max_record_id=max_id, manifest=manifest)
     db.add(version)
     try:

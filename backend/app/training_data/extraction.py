@@ -4,6 +4,9 @@ import ipaddress
 import re
 import socket
 import time
+import idna
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from dataclasses import asdict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
@@ -20,11 +23,25 @@ USER_AGENT = "GEOResearchCollector/1.0"
 MAX_BYTES = 2_000_000
 
 
+def canonical_host(host):
+    host = host.rstrip(".").lower()
+    if not host:
+        raise ValueError("Invalid hostname")
+    try:
+        return ipaddress.ip_address(host).compressed.lower()
+    except ValueError:
+        pass
+    try:
+        return idna.encode(host, uts46=True, std3_rules=True).decode("ascii").lower().rstrip(".")
+    except (UnicodeError, idna.IDNAError) as exc:
+        raise ValueError("Invalid internationalized hostname") from exc
+
+
 def normalize_url(url):
     parts = urlsplit(url.strip())
     if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username or parts.password:
         raise ValueError("Invalid public webpage URL")
-    host = parts.hostname.encode("idna").decode().lower()
+    host = canonical_host(parts.hostname)
     port = parts.port
     host = f"[{host}]" if ":" in host else host
     authority = host if not port or (parts.scheme, port) in {("https", 443), ("http", 80)} else f"{host}:{port}"
@@ -79,32 +96,109 @@ def bounded_get(url):
 
 
 class PolicyFetcher:
-    def __init__(self, config, get=bounded_get, sleep=time.sleep):
-        self.config, self.get, self.sleep = config, get, sleep
-        self.last_request = 0.0
+    def __init__(self, config, get=bounded_get, sleep=time.sleep, *, clock=time.time, cooldowns=None,
+                 persist_cooldown=None, load_cooldown=None):
+        self.config, self.get, self.sleep, self.clock = config, get, sleep, clock
+        self.persist_cooldown = persist_cooldown
+        self.load_cooldown = load_cooldown
+        self.cooldowns = cooldowns if cooldowns is not None else {}
+        self.last_origin_request = {}
+        self.origin_delays = {}
+
+    @staticmethod
+    def origin(url):
+        parts = urlsplit(url)
+        host = canonical_host(parts.hostname or "")
+        host = f"[{host}]" if ":" in host else host
+        return f"{parts.scheme.lower()}://{host}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+
+    @staticmethod
+    def retry_after(headers, now):
+        value = next((v for k,v in headers.items() if k.lower() == "retry-after"), None)
+        if not value: return None
+        try: return now + max(0.0, min(float(value), 86400.0))
+        except ValueError:
+            try:
+                target = parsedate_to_datetime(value)
+                if target.tzinfo is None: target = target.replace(tzinfo=timezone.utc)
+                return now + max(0.0, min((target - datetime.fromtimestamp(now, timezone.utc)).total_seconds(), 86400.0))
+            except (TypeError, ValueError, OverflowError): return None
 
     def _get(self, url, delay=None):
-        delay = max(self.config.delay_seconds, delay or 0)
-        self.sleep(max(0, delay - (time.monotonic() - self.last_request)))
+        origin = self.origin(url)
+        now = self.clock()
+        self.restore_cooldown(origin)
+        wait = max(self.config.delay_seconds, delay or 0, self.cooldowns.get(origin, 0)-now,
+                   self.last_origin_request.get(origin, 0)+max(self.config.delay_seconds, delay or 0)-now)
+        if wait > 0: self.sleep(wait)
+        response = self.get(url)
+        now = self.clock()
+        self.last_origin_request[origin] = now
+        status, headers, _ = response
+        deadline = self.cooldowns.get(origin, 0)
+        if status == 429:
+            deadline = max(deadline, self.retry_after(headers, now) or now + 60)
+        if self.origin_delays.get(origin, 0):
+            deadline = max(deadline, now + self.origin_delays[origin])
+        if deadline > now:
+            self.cooldowns[origin] = deadline
+            self._persist_cooldown(origin, deadline)
+        return response
+
+    def _persist_cooldown(self, origin, deadline):
+        if self.persist_cooldown:
+            self.persist_cooldown(origin, deadline)
+            return
         try:
-            return self.get(url)
-        finally:
-            self.last_request = time.monotonic()
+            from app.core.database import SessionLocal
+            from app.training_data.models import CollectionOriginState
+            with SessionLocal() as db:
+                row = db.query(CollectionOriginState).filter_by(origin=origin).first()
+                current = row.cooldown_until.timestamp() if row and row.cooldown_until.tzinfo else (
+                    row.cooldown_until.replace(tzinfo=timezone.utc).timestamp() if row else 0
+                )
+                if row is None:
+                    row = CollectionOriginState(origin=origin, cooldown_until=datetime.fromtimestamp(deadline, timezone.utc))
+                    db.add(row)
+                elif current < deadline:
+                    row.cooldown_until = datetime.fromtimestamp(deadline, timezone.utc)
+                db.commit()
+        except Exception:
+            # The worker caller is serialized with PostgreSQL advisory lock;
+            # failure to durably save a cooldown aborts capture (fail closed).
+            raise ValueError("Could not persist origin rate-limit cooldown")
+
+    def restore_cooldown(self, origin):
+        if origin in self.cooldowns: return self.cooldowns[origin]
+        if self.load_cooldown:
+            value = self.load_cooldown(origin)
+            if value is not None:
+                self.cooldowns[origin] = value
+            return self.cooldowns.get(origin, 0)
+        try:
+            from app.core.database import SessionLocal
+            from app.training_data.models import CollectionOriginState
+            with SessionLocal() as db:
+                row=db.query(CollectionOriginState).filter_by(origin=origin).first()
+                if row: self.cooldowns[origin]=row.cooldown_until.timestamp() if row.cooldown_until.tzinfo else row.cooldown_until.replace(tzinfo=timezone.utc).timestamp()
+        except Exception as exc:
+            raise ValueError("Could not restore origin rate-limit cooldown") from exc
+        return self.cooldowns.get(origin, 0)
 
     def capture(self, url):
         evidence = {"source_url": url, "captured_at": now().isoformat(), "method": "bounded-http-v1",
                     "raw_html": None, "extracted": None, "status": "unavailable", "policy": {"user_agent": USER_AGENT}}
         try:
             url = normalize_url(url)
-            host = urlsplit(url).hostname
+            host = canonical_host(urlsplit(url).hostname or "")
             def matches(domains):
-                return any(host == domain.lower() or host.endswith("." + domain.lower()) for domain in domains)
+                return any(host == canonical_host(domain) or host.endswith("." + canonical_host(domain)) for domain in domains)
             if matches(self.config.blocked_domains) or (self.config.allowed_domains and not matches(self.config.allowed_domains)):
                 raise ValueError("Source excluded by domain policy")
             if urlsplit(url).scheme != "https":
                 raise ValueError("Only HTTPS content capture is supported")
             robots_url = urlunsplit(("https", urlsplit(url).netloc, "/robots.txt", "", ""))
-            status, headers, body = self._get(robots_url)
+            status, headers, body = self._get(robots_url, max(self.config.delay_seconds, self.restore_cooldown(self.origin(robots_url))-self.clock()))
             robots = body.decode("utf-8", errors="replace")
             evidence["policy"].update(robots_url=robots_url, robots_status=status,
                                       robots_text=robots, robots_checked_at=now().isoformat())
@@ -115,14 +209,34 @@ class PolicyFetcher:
                 if not parser.can_fetch(USER_AGENT, url):
                     raise ValueError("robots.txt disallows collection")
                 delay = parser.crawl_delay(USER_AGENT) or 0
+                origin = self.origin(robots_url)
                 request_rate = parser.request_rate(USER_AGENT)
                 if request_rate:
                     delay = max(delay, request_rate.seconds / request_rate.requests)
                 if delay > 60:
                     raise ValueError("Source rate policy exceeds this worker's supported delay")
+                self.origin_delays[origin] = delay
+                deadline = max(self.cooldowns.get(origin, 0), self.clock() + delay)
+                self.cooldowns[origin] = deadline
+                if delay:
+                    self._persist_cooldown(origin, deadline)
             elif status not in {404, 410}:
                 raise ValueError(f"robots.txt unavailable or restricted (HTTP {status}); capture denied")
             status, headers, body = self._get(url, delay)
+            if status in {301,302,303,307,308} and headers.get("Location"):
+                from urllib.parse import urljoin
+                redirected=normalize_url(urljoin(url,headers["Location"]))
+                redirected_host=canonical_host(urlsplit(redirected).hostname or "")
+                redirect_matches = lambda domains: any(
+                    redirected_host == canonical_host(domain)
+                    or redirected_host.endswith("." + canonical_host(domain))
+                    for domain in domains
+                )
+                if redirect_matches(self.config.blocked_domains) or (self.config.allowed_domains and not redirect_matches(self.config.allowed_domains)):
+                    raise ValueError("Redirect destination excluded by domain policy")
+                raise ValueError("Redirect capture disabled; destination passed domain policy")
+            if status == 429:
+                evidence["retry_after"] = next((v for k,v in headers.items() if k.lower()=="retry-after"), None)
             headers = {key.lower(): value for key, value in headers.items()}
             evidence.update(http_status=status, response_headers={key: headers[key] for key in
                 ("content-type", "last-modified", "etag", "x-robots-tag", "retry-after") if key in headers})

@@ -40,7 +40,7 @@ def test_brave_preserves_result_order_and_request_contract(monkeypatch):
 
     def request(url, **kwargs):
         captured.update({"url": url, **kwargs})
-        return Response(payload=brave_payload())
+        return Response(payload=brave_payload(10))
 
     monkeypatch.setattr("app.ge.brave_search_provider.requests.get", request)
     monkeypatch.setattr(
@@ -76,6 +76,12 @@ def test_brave_preserves_result_order_and_request_contract(monkeypatch):
         "Snippet 1", "Snippet 2", "Snippet 3"
     ]
     assert all(item.retrieval_provider == "brave" for item in documents)
+    assert len(documents) == 3
+    assert all(item.provider_metadata == {
+        "requested_count": 10, "retained_top_k": 3,
+        "country": "US", "search_lang": "en",
+    } for item in documents)
+    assert all(item.retrieved_at.tzinfo == timezone.utc for item in documents)
 
 
 def test_missing_brave_key_disables_only_live_retrieval():

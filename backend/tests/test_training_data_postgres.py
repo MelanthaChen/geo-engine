@@ -11,6 +11,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, text, inspect
+from unittest.mock import patch
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
@@ -35,9 +36,14 @@ def postgres():
     spec = importlib.util.spec_from_file_location("geo_collection_migration", migration_path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
+    cooldown_path = Path(__file__).parents[1] / "alembic/versions/20261201_0031_geo_origin_cooldowns.py"
+    cooldown_spec = importlib.util.spec_from_file_location("geo_origin_cooldown_migration", cooldown_path)
+    cooldown_migration = importlib.util.module_from_spec(cooldown_spec)
+    cooldown_spec.loader.exec_module(cooldown_migration)
     with scoped.begin() as connection:
         with Operations.context(MigrationContext.configure(connection)):
             migration.upgrade()
+            cooldown_migration.upgrade()
     try:
         yield scoped
     finally:
@@ -48,7 +54,7 @@ def postgres():
 
 
 def test_migration_persistence_immutability_and_streaming(postgres):
-    assert len(inspect(postgres).get_table_names()) == 6
+    assert len(inspect(postgres).get_table_names()) == 7
     with sessionmaker(bind=postgres)() as db:
         job = create_job(db, config())
         process_job(db, job.id, provider=FixtureProvider(), fetcher=fetcher(), sleep=lambda _: None)
@@ -65,6 +71,90 @@ def test_migration_persistence_immutability_and_streaming(postgres):
         with pytest.raises(DBAPIError, match="immutable"):
             db.execute(text("UPDATE geo_collection_questions SET text='changed'"))
         db.rollback()
+
+
+def test_completed_job_reseals_after_crash_and_timezone_exports_match(postgres):
+    from app.training_data.models import CollectionQuestion as Question
+    from app.training_data.queries import CollectionConfig
+    from app.training_data import service
+    with sessionmaker(bind=postgres)() as db:
+        job=create_job(db, config())
+        process_job(db, job.id, provider=FixtureProvider(), fetcher=fetcher(), sleep=lambda _:None)
+        version=db.query(Version).filter_by(job_id=job.id).one()
+        from app.training_data.service import iter_records, seal_version
+        from app.teacher_pipeline.provenance import canonical_json, provenance_hash
+        before_records = [canonical_json(row) for row in iter_records(db, job.id, version.max_record_id)]
+        manifest_copy = {key: value for key, value in version.manifest.items() if key != "manifest_sha256"}
+        assert version.manifest["manifest_sha256"] == provenance_hash(manifest_copy)
+        fingerprint = version.fingerprint
+        original="".join(export_chunks(db,version,"jsonl"))
+        db.execute(text("SET TIME ZONE 'UTC'")); db.expire_all()
+        utc_version=db.get(Version,version.id)
+        utc="".join(export_chunks(db,utc_version,"jsonl"))
+        utc_records = [canonical_json(row) for row in iter_records(db, job.id, version.max_record_id)]
+        assert seal_version(db, job.id).fingerprint == fingerprint
+        db.execute(text("SET TIME ZONE 'America/New_York'")); db.expire_all()
+        ny_version=db.get(Version,version.id)
+        ny="".join(export_chunks(db,ny_version,"jsonl"))
+        ny_records = [canonical_json(row) for row in iter_records(db, job.id, version.max_record_id)]
+        assert utc==ny==original and utc_records==ny_records==before_records
+        assert ny_version.manifest["manifest_sha256"] == version.manifest["manifest_sha256"]
+        job.status="running"; db.commit()
+        with pytest.raises(SystemExit):
+            with patch("app.training_data.service.seal_version",side_effect=SystemExit):
+                service.process_job(db,job.id,provider=FixtureProvider(),fetcher=fetcher(),sleep=lambda _:None)
+        assert db.get(Job,job.id).status=="completed"
+        # Delete is prohibited by the immutable evidence trigger; simulate the
+        # precise crash window on a separate completed job before first seal.
+        other=create_job(db, CollectionConfig(topic="crash seal",query_count=1,max_search_calls=1))
+        db.query(Question).filter_by(job_id=other.id).update({"status":"failed"})
+        other.status="completed"; db.commit()
+        with patch("app.training_data.service.seal_version",side_effect=SystemExit):
+            try: service.process_job(db,other.id,provider=FixtureProvider(),fetcher=fetcher(),sleep=lambda _:None)
+            except SystemExit: pass
+        with patch("app.training_data.service.seal_version",wraps=service.seal_version) as seal:
+            service.process_job(db,other.id,provider=FixtureProvider(),fetcher=fetcher(),sleep=lambda _:None)
+            seal.assert_called_once()
+        assert db.query(Version).filter_by(job_id=other.id).count()==1
+
+
+def test_origin_cooldown_and_robots_delay_survive_fetcher_restart(postgres):
+    from app.training_data.extraction import PolicyFetcher
+    clock = [100.0]
+    requests = []
+    def sleep(seconds):
+        clock[0] += seconds
+    with patch("app.core.database.SessionLocal", sessionmaker(bind=postgres)):
+        def limited_get(url):
+            requests.append((url, clock[0]))
+            if url.endswith("robots.txt"):
+                return 200, {}, b"User-agent: *\nAllow: /"
+            return 429, {"Retry-After": "30"}, b""
+        first = PolicyFetcher(config(delay_seconds=1), get=limited_get, sleep=sleep, clock=lambda: clock[0])
+        first.capture("https://example.org/limited")
+        with postgres.connect() as connection:
+            persisted = connection.execute(text(
+                "SELECT cooldown_until FROM geo_collection_origin_state WHERE origin='https://example.org:443'"
+            )).scalar_one()
+        assert persisted.timestamp() >= 130
+        clock[0] += 2
+
+        def success_get(url):
+            requests.append((url, clock[0]))
+            if url.endswith("robots.txt"):
+                return 200, {}, b"User-agent: *\nAllow: /\nCrawl-delay: 30"
+            return 200, {"Content-Type": "text/html"}, b"<html><body><main><p>Research page</p></main></body></html>"
+        second = PolicyFetcher(config(delay_seconds=1), get=success_get, sleep=sleep, clock=lambda: clock[0])
+        assert second.capture("https://example.org/after-restart")["status"] == "extracted"
+        page_time = next(at for url, at in requests if url.endswith("/after-restart"))
+        assert page_time >= 130
+        # A third process begins after the webpage request. The robots crawl-delay
+        # has been persisted as the next allowed request time.
+        clock[0] += 2
+        third = PolicyFetcher(config(delay_seconds=1), get=success_get, sleep=sleep, clock=lambda: clock[0])
+        third.capture("https://example.org/third")
+        third_robots_time = [at for url, at in requests if url.endswith("robots.txt")][-1]
+        assert third_robots_time >= page_time + 30
 
 
 def test_concurrent_duplicate_creation_and_queue_lock(postgres):
