@@ -19,8 +19,9 @@ from app.teacher_pipeline.provenance import canonical_json, provenance_hash
 from app.training_data.extraction import PolicyFetcher, analyze, normalize_url
 from app.training_data.models import (CollectionJob as Job, CollectionQuestion as Question,
     CollectionResult as Result, CollectionSnapshot as Snapshot, CollectionRecord as Record,
-    CollectionVersion as Version, now, uid)
-from app.training_data.queries import CollectionConfig, generate_questions, POLICY
+    CollectionVersion as Version, CollectionAnswer as Answer, CollectionCandidateLabel as CandidateLabel,
+    CollectionReviewEvent as ReviewEvent, now, uid)
+from app.training_data.queries import CollectionConfig, generate_questions, POLICY, normalized_question
 
 SCHEMA = {
     "schema_version": "geo-observations-v1",
@@ -316,12 +317,82 @@ def iter_records(db, job_id, max_id):
         after = rows[-1].id
 
 
+def iter_research_records(db, job_id, answer_ids, max_review_id, dataset_version=None):
+    if not answer_ids:
+        return
+    answers = (db.query(Answer).filter(Answer.job_id == job_id, Answer.id.in_(answer_ids), Answer.status == "complete")
+               .order_by(Answer.created_at, Answer.id).all())
+    for answer in answers:
+        question = db.get(Question, answer.question_id)
+        labels = db.query(CandidateLabel).filter_by(answer_id=answer.id).order_by(CandidateLabel.result_id).all()
+        for label in labels:
+            result = db.get(Result, label.result_id)
+            record = db.query(Record).filter_by(result_id=result.id).one_or_none()
+            snapshot = db.get(Snapshot, record.snapshot_id) if record else None
+            extracted_content = ((snapshot.evidence.get("extracted") or {}).get("main_content") if snapshot else None)
+            extracted_content_hash = hashlib.sha256((extracted_content or "").encode("utf-8")).hexdigest() if snapshot else None
+            query_id = (question.generation or {}).get("query_id") or "q_" + hashlib.sha256(normalized_question(question.text).encode()).hexdigest()[:24]
+            reviews = (db.query(ReviewEvent).filter(ReviewEvent.candidate_label_id == label.id,
+                ReviewEvent.id <= max_review_id).order_by(ReviewEvent.id.desc()).first()) if max_review_id else None
+            payload = {
+                "schema_version": "geo-citation-pair-v1",
+                "dataset_id": job_id,
+                "dataset_version": dataset_version,
+                "query": {"query_id": query_id, "text": question.text,
+                    "category": (question.generation or {}).get("category"),
+                    "intent": (question.generation or {}).get("intent"),
+                    "tags": (question.generation or {}).get("seed_tags", []),
+                    "provenance": (question.generation or {}).get("seed_provenance")},
+                "answer": {"engine": answer.engine, "model_version": answer.model_version,
+                    "text": answer.answer_text, "citations": answer.citations,
+                    "generated_at": canonical_datetime(answer.generated_at),
+                    "prompt_version": answer.prompt_version, "configuration": answer.configuration,
+                    "prompt_sha256": answer.prompt_sha256, "answer_sha256": answer.answer_sha256,
+                    "source_context_sha256": answer.source_context_sha256},
+                "candidate": {"result_id": result.id, "url": result.url,
+                    "domain": result.evidence.get("domain") or _domain(result.url),
+                    "original_rank": result.rank, "title": result.evidence.get("title"),
+                    "retrieval_provider": result.evidence.get("retrieval_provider"),
+                    "retrieval_parameters": (result.evidence.get("request") or {}).get("parameters"),
+                    "retrieved_at": canonical_datetime(result.evidence.get("retrieved_at")),
+                    "snapshot_id": snapshot.id if snapshot else None,
+                    "content_sha256": extracted_content_hash,
+                    "snapshot_evidence_sha256": snapshot.content_hash if snapshot else None,
+                    "content": extracted_content,
+                    "geo_features": record.analysis if record else None},
+                "label": {"automatic": label.automatic_label,
+                    "effective": reviews.label if reviews else label.automatic_label,
+                    "source": "human_review" if reviews else "automatic_unreviewed",
+                    "attribution_status": label.attribution_status,
+                    "review": {"reviewer_id": reviews.reviewer_id, "label": reviews.label,
+                        "note": reviews.note, "evidence": reviews.evidence,
+                        "reviewed_at": canonical_datetime(reviews.reviewed_at),
+                        "provenance_sha256": reviews.provenance_sha256} if reviews else None,
+                    "automatic_evidence": label.evidence,
+                    "provenance_sha256": label.provenance_sha256},
+                "recorded_at": canonical_datetime(answer.created_at),
+                "provenance_sha256": answer.provenance_sha256,
+            }
+            payload["record_sha256"] = provenance_hash(payload)
+            yield payload
+
+
+def _domain(url):
+    from urllib.parse import urlparse
+    return urlparse(url).hostname
+
+
 def seal_version(db, job_id):
     job = db.get(Job, job_id)
     if job.status not in {"completed", "failed", "paused"}:
         raise ValueError("Pause or finish the job before sealing a version")
     max_id = db.query(func.max(Record.id)).filter_by(job_id=job_id).scalar() or 0
-    fingerprint = provenance_hash({"job": job_id, "max_record_id": max_id, "schema": SCHEMA["schema_version"]})
+    answer_ids = [row[0] for row in db.query(Answer.id).filter_by(job_id=job_id, status="complete").order_by(Answer.created_at, Answer.id).all()]
+    max_review_id = (db.query(func.max(ReviewEvent.id)).join(CandidateLabel).filter(CandidateLabel.job_id == job_id).scalar() or 0)
+    legacy_fingerprint = provenance_hash({"job": job_id, "max_record_id": max_id, "schema": SCHEMA["schema_version"]})
+    fingerprint = legacy_fingerprint if not answer_ids and not max_review_id else provenance_hash({
+        "job": job_id, "max_record_id": max_id, "schema": SCHEMA["schema_version"],
+        "answer_ids": answer_ids, "max_review_id": max_review_id})
     existing = db.query(Version).filter_by(fingerprint=fingerprint).first()
     if existing:
         return existing
@@ -347,6 +418,17 @@ def seal_version(db, job_id):
         bucket["token_coverage_sum"] += analysis["query_token_coverage"] or 0.0
     for bucket in patterns.values():
         bucket["mean_query_token_coverage"] = bucket.pop("token_coverage_sum") / bucket["extracted"] if bucket["extracted"] else None
+    version_id = uid()
+    research_digest = hashlib.sha256()
+    research_count = 0
+    automatic_labels, reviewed_labels = {}, {}
+    for pair in iter_research_records(db, job_id, answer_ids, max_review_id, dataset_version=version_id):
+        research_digest.update((pair["record_sha256"] + "\n").encode())
+        research_count += 1
+        auto = pair["label"]["automatic"]
+        effective = pair["label"]["effective"]
+        automatic_labels[auto] = automatic_labels.get(auto, 0) + 1
+        reviewed_labels[effective] = reviewed_labels.get(effective, 0) + 1
     manifest = {"observed_patterns_by_rank": patterns,
         "pattern_interpretation": "Query-result weighted descriptive counts, not causal rank explanations. Repeated URLs can contribute multiple observations.", "schema": SCHEMA, "config": job.config, "generation_policy": POLICY,
         "record_count": count, "records_sha256": digest.hexdigest(), "order": "record_id ascending",
@@ -355,9 +437,14 @@ def seal_version(db, job_id):
                     "searches": dict(db.query(Question.status, func.count(Question.id)).filter_by(job_id=job_id).group_by(Question.status).all())},
         "provenance": {"dataset_id": job_id, "collection_created_at": canonical_datetime(job.created_at),
                        "source_mode": "fixture" if fixtures and fixtures == count else "mixed" if fixtures else "observational_web", "experiment_ids": [], "calls_dispatched": job.calls_used},
+        "research_dataset": {"schema_version": "geo-citation-pair-v1", "answer_context_count": len(answer_ids),
+            "candidate_pair_count": research_count, "records_sha256": research_digest.hexdigest(),
+            "automatic_labels": automatic_labels, "effective_labels": reviewed_labels,
+            "max_review_event_id": max_review_id, "answer_ids": answer_ids,
+            "review_policy": "Most recent append-only reviewer event at or before this version; otherwise automatic label remains unreviewed."},
         "deduplication": "Questions normalized within job; normalized URLs captured once per job. Split datasets by URL/content hash to avoid leakage."}
     manifest["manifest_sha256"] = provenance_hash(manifest)
-    version = Version(id=uid(), job_id=job_id, fingerprint=fingerprint, max_record_id=max_id, manifest=manifest)
+    version = Version(id=version_id, job_id=job_id, fingerprint=fingerprint, max_record_id=max_id, manifest=manifest)
     db.add(version)
     try:
         db.commit()
@@ -368,6 +455,12 @@ def seal_version(db, job_id):
 
 
 def export_chunks(db, version, format):
+    if format == "research-jsonl":
+        research = version.manifest.get("research_dataset") or {}
+        yield from (canonical_json(record) + "\n" for record in iter_research_records(
+            db, version.job_id, research.get("answer_ids", []),
+            research.get("max_review_event_id", 0), dataset_version=version.id))
+        return
     fields = ["schema_version", "source_mode", "record_id", "dataset_id", "query", "retrieval", "snapshot", "analysis", "processed_at", "record_sha256"]
     if format == "jsonl":
         for record in iter_records(db, version.job_id, version.max_record_id):

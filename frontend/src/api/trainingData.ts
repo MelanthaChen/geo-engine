@@ -6,10 +6,12 @@ export type CollectionConfig = {
   intents: string[]; seed_questions: string[]; provider: string; top_k: number;
   max_search_calls: number; delay_seconds: number; allowed_domains: string[];
   blocked_domains: string[]; source_terms_reviewed: boolean;
+  seed_ids: string[]; seed_sampling_seed: number; seed_stratify_by: string; seed_terms_reviewed: boolean;
 };
 export type ProviderOption = { id: string; configured: boolean; top_k_limit: number; language_policy: string };
 export type Overview = { questions: number; search_results: number; unique_webpages: number; processed_records: number;
-  dataset_versions: number; failed_jobs: number; pending_jobs: number; providers: ProviderOption[]; enabled: boolean };
+  dataset_versions: number; failed_jobs: number; pending_jobs: number; providers: ProviderOption[]; enabled: boolean;
+  answer_generation_enabled?: boolean; answer_engine?: string; answer_model?: string };
 export type Preview = { questions: number; examples: {text: string}[]; search_calls_upper_bound: number;
   webpages_upper_bound: number; generation_api_calls: number; estimated_cost_usd: number | null;
   cost_note: string; provider: ProviderOption; enabled: boolean };
@@ -57,5 +59,10 @@ export const trainingData = {
   record: async (id: number) => (await call<Record<string, unknown>>("get", `${root}/records/${id}`)).data,
   versions: async (id: string, offset = 0) => (await call<Paginated<Version>>("get", `${root}/versions`, undefined, {params: {job_id: id, offset, limit: 25}})).data,
   seal: async (id: string) => (await call("post", `${root}/jobs/${id}/versions/seal`)).data,
-  exportUrl: (id: string, format: "jsonl" | "csv" | "manifest") => `${API_BASE_URL}${root}/versions/${encodeURIComponent(id)}/export?format=${format}`,
+  seedSample: (count = 20, seed = 1729, stratify_by = "category") => call<{items: Array<Record<string, unknown>>}>("get", `${root}/seeds/geo-bench/sample`, undefined, {params: {count, seed, stratify_by}}).then(r => r.data),
+  generateAnswers: (id: string, seed = 1729) => call("post", `${root}/jobs/${id}/answers/generate`, {seed}).then(r => r.data),
+  answers: (id: string) => call<Paginated<Record<string, unknown>>>("get", `${root}/jobs/${id}/answers`).then(r => r.data),
+  reviewQueue: (id: string) => call<{items: Array<Record<string, unknown>>; quality: Record<string, unknown>}>("get", `${root}/jobs/${id}/review-queue`).then(r => r.data),
+  submitReview: (id: string, label: string, note: string) => call("post", `${root}/candidate-labels/${id}/reviews`, {label, note}).then(r => r.data),
+  exportUrl: (id: string, format: "jsonl" | "research-jsonl" | "csv" | "manifest") => `${API_BASE_URL}${root}/versions/${encodeURIComponent(id)}/export?format=${format}`,
 };

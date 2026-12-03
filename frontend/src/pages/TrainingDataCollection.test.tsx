@@ -10,6 +10,7 @@ import { trainingData } from "@/api/trainingData";
 vi.mock("@/api/trainingData", () => ({trainingData: {
   overview: vi.fn(), preview: vi.fn(), create: vi.fn(), jobs: vi.fn(), action: vi.fn(),
   records: vi.fn(), questions: vi.fn(), record: vi.fn(), versions: vi.fn(), seal: vi.fn(),
+  seedSample: vi.fn(), generateAnswers: vi.fn(), answers: vi.fn(), reviewQueue: vi.fn(), submitReview: vi.fn(),
   exportUrl: (id: string, format: string) => `/export/${id}?format=${format}`,
 }}));
 vi.mock("@/contexts/PropertyContext", () => ({useProperty: () => ({activeProperty: {brand_name: "Test"}})}));
@@ -17,7 +18,7 @@ vi.mock("@/components/PropertySelector", () => ({PropertySelector: () => <span>P
 const overview = {questions: 3, search_results: 3, unique_webpages: 1, processed_records: 3,
   dataset_versions: 1, failed_jobs: 0, pending_jobs: 0, enabled: true,
   providers: [{id: "exa", configured: true, top_k_limit: 10, language_policy: "query text"}]};
-const config = {topic: "Solar", query_count: 3, language: "en" as const, categories: [], intents: ["informational"], seed_questions: [], provider: "exa", top_k: 5, max_search_calls: 3, delay_seconds: 2, allowed_domains: [], blocked_domains: [], source_terms_reviewed: true};
+const config = {topic: "Solar", query_count: 3, language: "en" as const, categories: [], intents: ["informational"], seed_questions: [], seed_ids: [], seed_sampling_seed: 2027, seed_stratify_by: "category", seed_terms_reviewed: false, provider: "exa", top_k: 5, max_search_calls: 3, delay_seconds: 2, allowed_domains: [], blocked_domains: [], source_terms_reviewed: true};
 const job = {id: "job-1", status: "completed", config, calls_used: 3, error: null, question_counts: {collected: 3}, processed_records: 3, search_results: 3};
 
 beforeEach(() => {
@@ -27,6 +28,9 @@ beforeEach(() => {
   vi.mocked(trainingData.records).mockResolvedValue({items: [{id: 1, query: "How do solar panels work?", url: "https://example.org", rank: 2, provider: "fixture"}], total: 30});
   vi.mocked(trainingData.questions).mockResolvedValue({items: [{id: 1, text: "Failed question", status: "uncertain", error: "Not replayed", generation: {source: "template"}}], total: 1});
   vi.mocked(trainingData.versions).mockResolvedValue({items: [{id: "version-1", created_at: "2026-11-20", manifest: {record_count: 3, quality: {unreviewed_labels: 3}, schema: {schema_version: "geo-observations-v1"}}}], total: 1});
+  vi.mocked(trainingData.answers).mockResolvedValue({items: [], total: 0});
+  vi.mocked(trainingData.reviewQueue).mockResolvedValue({items: [], quality: {review_queue_count: 0}});
+  vi.mocked(trainingData.seedSample).mockResolvedValue({items: []});
   vi.mocked(trainingData.preview).mockResolvedValue({questions: 20, examples: [{text: "What is solar?"}], search_calls_upper_bound: 20, webpages_upper_bound: 100, generation_api_calls: 0, estimated_cost_usd: null, cost_note: "Review plan pricing", provider: overview.providers[0], enabled: true});
   vi.mocked(trainingData.create).mockResolvedValue(job);
   vi.mocked(trainingData.action).mockResolvedValue(job);

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GEO candidate citation pair v1",
+  "type": "object",
+  "required": ["schema_version", "dataset_id", "dataset_version", "query", "answer", "candidate", "label", "recorded_at", "provenance_sha256", "record_sha256"],
+  "properties": {
+    "schema_version": {"const": "geo-citation-pair-v1"},
+    "dataset_id": {"type": "string", "format": "uuid"},
+    "dataset_version": {"type": "string", "format": "uuid"},
+    "query": {"type": "object", "required": ["query_id", "text", "category", "intent", "tags"], "properties": {
+      "query_id": {"type": "string"}, "text": {"type": "string"}, "category": {"type": ["string", "null"]},
+      "intent": {"type": ["string", "null"]}, "tags": {"type": "array", "items": {"type": "string"}},
+      "provenance": {"type": ["object", "null"]}}},
+    "answer": {"type": "object", "required": ["engine", "model_version", "text", "citations", "generated_at", "prompt_version", "prompt_sha256", "answer_sha256", "source_context_sha256"], "properties": {
+      "engine": {"type": "string"}, "model_version": {"type": "string"}, "text": {"type": "string"},
+      "citations": {"type": "array", "items": {"type": "object"}}, "generated_at": {"type": "string", "format": "date-time"},
+      "prompt_version": {"type": "string"}, "configuration": {"type": "object"},
+      "prompt_sha256": {"$ref": "#/$defs/hash"}, "answer_sha256": {"$ref": "#/$defs/hash"},
+      "source_context_sha256": {"$ref": "#/$defs/hash"}}},
+    "candidate": {"type": "object", "required": ["result_id", "url", "domain", "original_rank", "retrieval_provider", "retrieved_at", "snapshot_id", "content_sha256", "content", "geo_features"], "properties": {
+      "result_id": {"type": "integer"}, "url": {"type": "string", "format": "uri"}, "domain": {"type": ["string", "null"]},
+      "original_rank": {"type": "integer", "minimum": 1}, "retrieval_provider": {"type": ["string", "null"]},
+      "retrieval_parameters": {"type": ["object", "null"]}, "retrieved_at": {"type": ["string", "null"], "format": "date-time"},
+      "snapshot_id": {"type": ["string", "null"]}, "content_sha256": {"type": ["string", "null"]},
+      "snapshot_evidence_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+      "content": {"type": ["string", "null"]}, "geo_features": {"type": ["object", "null"]}}},
+    "label": {"type": "object", "required": ["automatic", "effective", "source", "attribution_status", "automatic_evidence", "provenance_sha256"], "properties": {
+      "automatic": {"enum": ["cited", "uncited", "ambiguous", "unverified"]},
+      "effective": {"enum": ["cited", "uncited", "ambiguous", "unverified"]},
+      "source": {"enum": ["automatic_unreviewed", "human_review"]},
+      "attribution_status": {"type": "string"}, "review": {"type": ["object", "null"]},
+      "automatic_evidence": {"type": "object"}, "provenance_sha256": {"$ref": "#/$defs/hash"}}},
+    "recorded_at": {"type": "string", "format": "date-time"},
+    "provenance_sha256": {"$ref": "#/$defs/hash"},
+    "record_sha256": {"$ref": "#/$defs/hash"}
+  },
+  "$defs": {"hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+}

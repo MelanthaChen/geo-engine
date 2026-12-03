@@ -16,6 +16,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 from app.training_data.models import CollectionJob as Job, CollectionRecord as Record, CollectionVersion as Version
+from app.training_data import service
 from app.training_data.service import create_job, process_job, export_chunks
 from app.training_data.worker import LOCK_ID
 from test_training_data import config, FixtureProvider, fetcher
@@ -44,6 +45,11 @@ def postgres():
         with Operations.context(MigrationContext.configure(connection)):
             migration.upgrade()
             cooldown_migration.upgrade()
+            research_path = Path(__file__).parents[1] / "alembic/versions/20261203_0033_geo_answer_citation_review.py"
+            research_spec = importlib.util.spec_from_file_location("geo_answer_citation_review", research_path)
+            research_migration = importlib.util.module_from_spec(research_spec)
+            research_spec.loader.exec_module(research_migration)
+            research_migration.upgrade()
     try:
         yield scoped
     finally:
@@ -54,7 +60,7 @@ def postgres():
 
 
 def test_migration_persistence_immutability_and_streaming(postgres):
-    assert len(inspect(postgres).get_table_names()) == 7
+    assert len(inspect(postgres).get_table_names()) == 11
     with sessionmaker(bind=postgres)() as db:
         job = create_job(db, config())
         process_job(db, job.id, provider=FixtureProvider(), fetcher=fetcher(), sleep=lambda _: None)
@@ -200,3 +206,31 @@ def test_experiment_provenance_migration_is_additive_and_outreach_independent():
         with engine.begin() as connection:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         engine.dispose()
+
+
+def test_answer_labels_reviews_and_research_exports_are_immutable(postgres):
+    from app.training_data.answers import generate_answers, review_candidate
+    from app.training_data.models import CollectionAnswer, CollectionCandidateLabel, CollectionReviewEvent
+    class Answerer:
+        engine = "fixture-answer"
+        model_version = "fixture-1"
+        def generate(self, *, prompt, configuration):
+            return {"answer": "The page explains the topic [S2].", "citations": ["S2"]}
+    with sessionmaker(bind=postgres)() as db:
+        job = create_job(db, config())
+        process_job(db, job.id, provider=FixtureProvider(), fetcher=fetcher(), sleep=lambda _: None)
+        result = generate_answers(db, job.id, provider=Answerer())
+        assert result["created"] == 3
+        answer = db.query(CollectionAnswer).filter_by(job_id=job.id, status="complete").first()
+        label = db.query(CollectionCandidateLabel).filter_by(answer_id=answer.id).one()
+        review_candidate(db, label.id, reviewer_id="postgres-reviewer", label="ambiguous", note="Marker needs checking")
+        version = service.seal_version(db, job.id)
+        original = "".join(export_chunks(db, version, "research-jsonl"))
+        with pytest.raises(DBAPIError, match="immutable"):
+            db.execute(text("UPDATE geo_collection_answers SET answer_text='tampered' WHERE id=:id"), {"id": answer.id})
+        db.rollback()
+        with pytest.raises(DBAPIError, match="immutable"):
+            db.execute(text("UPDATE geo_collection_review_events SET label='cited' WHERE candidate_label_id=:id"), {"id": label.id})
+        db.rollback()
+        assert "".join(export_chunks(db, version, "research-jsonl")) == original
+        assert version.manifest["research_dataset"]["candidate_pair_count"] == 3

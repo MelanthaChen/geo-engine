@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     FRONTEND_ORIGINS: str | None = None
     GITHUB_TOKEN: str | None = None
     GEO_TRAINING_COLLECTION_ENABLED: bool = False
+    GEO_TRAINING_ANSWER_GENERATION_ENABLED: bool = False
+    OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    GEO_TRAINING_ANSWER_MODEL: str = "qwen3:4b"
     GEO_ENGINE_DEPLOYMENT_ENVIRONMENT: str | None = None
     GEO_ENGINE_DATABASE_ID: str | None = None
     SEARCH_PROVIDER: str = "exa"

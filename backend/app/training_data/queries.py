@@ -1,6 +1,7 @@
 """Offline synthetic questions: versioned, finite and never observed search demand."""
 import re
 import unicodedata
+import hashlib
 from itertools import product
 from typing import Literal
 
@@ -38,6 +39,12 @@ class CollectionConfig(BaseModel):
     categories: list[str] = Field(default_factory=list, max_length=50)
     intents: list[Literal["informational", "comparison", "commercial", "how_to", "troubleshooting"]] = Field(default_factory=lambda: list(INTENTS), min_length=1, max_length=5)
     seed_questions: list[str] = Field(default_factory=list, max_length=10000)
+    seed_metadata: list[dict] = Field(default_factory=list, max_length=1000)
+    seed_dataset_version: str | None = None
+    seed_ids: list[str] = Field(default_factory=list, max_length=1000)
+    seed_sampling_seed: int = 1729
+    seed_stratify_by: str = "category"
+    seed_terms_reviewed: bool = False
     provider: Literal["exa", "brave", "google"] = "exa"
     top_k: int = Field(default=5, ge=1, le=10)
     max_search_calls: int = Field(default=20, ge=1, le=10000)
@@ -68,9 +75,11 @@ def normalized_question(text):
 def generate_questions(config):
     seen = set()
     count = 0
+    metadata_by_query = {normalized_question(str(item.get("query") or "")): item for item in config.seed_metadata}
     def candidates():
         for seed in config.seed_questions:
-            yield seed, "seed", "user_supplied", None
+            metadata = metadata_by_query.get(normalized_question(seed), {})
+            yield seed, "geo_bench_seed" if metadata else "seed", metadata.get("intent", "benchmark_seed"), metadata.get("category", "GEO-Bench")
         # Interleave topic/intent before varying phrasing, for diversity at small counts.
         topics = [config.topic, *[f"{config.topic}: {category}" for category in config.categories]]
         for context, variant, topic, intent in product(CONTEXTS[config.language], range(4), topics, config.intents):
@@ -80,9 +89,16 @@ def generate_questions(config):
         if not normalized or normalized in seen:
             continue
         seen.add(normalized)
+        seed_metadata = next((item for item in config.seed_metadata if normalized_question(str(item.get("query") or "")) == normalized), {})
+        query_id = seed_metadata.get("query_id") or "q_" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
         yield {"text": text, "fingerprint": provenance_hash({"text": normalized}), "generation": {
             "policy": POLICY, "source": source, "intent": intent, "category": topic,
             "language": config.language, "observed_search_demand": False,
+            "query_id": query_id,
+            **({"seed_provenance": seed_metadata.get("provenance"), "seed_tags": seed_metadata.get("tags"),
+               "sample_stratum": seed_metadata.get("sample_stratum"),
+               "source_sugg_idxs": seed_metadata.get("source_sugg_idxs", []),
+               "source_urls": seed_metadata.get("source_urls", [])} if seed_metadata else {}),
         }}
         count += 1
         if count >= config.query_count:
