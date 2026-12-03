@@ -132,6 +132,10 @@ def match_citations(answer_text: str, declared_citations: list, sources: list[di
             forced_ambiguous.update(item["result_id"] for item in matches)
         source_refs.append((canonical, "url", matches[0]["source_id"] if len(matches) == 1 else None))
     marker_set, declared_set = set(markers), set(declared)
+    # Inline markers are direct answer evidence. The parallel JSON citations
+    # field is provenance, but a missing or inconsistent declaration must not
+    # invalidate an exact [S<n>] marker. Declaration-only sources stay
+    # ambiguous below.
     valid_declaration = marker_set == declared_set and all(item in by_id for item in declared)
     has_unmatched_reference = any(source_id is None for _, _, source_id in source_refs)
     citations = []
@@ -140,7 +144,7 @@ def match_citations(answer_text: str, declared_citations: list, sources: list[di
     declared_targets = {by_id[item]["result_id"] for item in declared if item in by_id and item not in marker_set}
     for index, (reference, kind, source_id) in enumerate(source_refs):
         source = by_id.get(source_id) if source_id else None
-        status = "matched" if source and (kind == "url" or valid_declaration) else (
+        status = "matched" if source and (kind == "url" or kind == "marker") else (
             "ambiguous" if source_id is None or not valid_declaration else "unverified")
         if source and status == "matched":
             matches_by_result[source["result_id"]] = (status, reference)
@@ -180,10 +184,10 @@ def match_citations(answer_text: str, declared_citations: list, sources: list[di
         elif has_unmatched_reference:
             label = "ambiguous"
             reason = "answer_contains_a_reference_not_matched_to_a_retrieved_candidate"
-        elif no_refs and valid_declaration:
+        elif no_refs:
             label = "unverified"
             reason = "no_explicit_citation_evidence_to_distinguish_uncited_from_unextracted"
-        elif valid_declaration and not has_unmatched_reference and all((item in by_id) for item in declared):
+        elif source_refs and not has_unmatched_reference:
             label = "uncited"
             reason = "candidate_not_in_explicit_answer_citation_set"
         else:

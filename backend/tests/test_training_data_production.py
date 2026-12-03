@@ -81,12 +81,18 @@ def _sources():
             {"source_id": "S2", "result_id": 12, "url": "https://b.example/two", "rank": 2, "content": "source two"}]
 
 
-def test_citations_require_explicit_answer_reference_and_conflicts_are_ambiguous():
+def test_inline_markers_are_direct_evidence_and_declaration_conflicts_remain_visible():
     citations, labels = match_citations("Evidence supports this [S2].", ["S2"], _sources())
     assert labels[11][0] == "uncited" and labels[12][0] == "cited"
     assert citations[0]["match_status"] == "matched"
     _, conflict = match_citations("Evidence supports this [S2].", ["S1"], _sources())
-    assert conflict[11][0] == conflict[12][0] == "ambiguous"
+    assert conflict[11][0] == "ambiguous"  # Model declared S1 but did not cite it inline.
+    assert conflict[12] == ("cited", "explicit_answer_marker_or_exact_candidate_url")
+    undeclared, direct = match_citations("Evidence supports this [S2].", [], _sources())
+    assert direct[12][0] == "cited" and direct[11][0] == "uncited"
+    assert undeclared[0]["match_status"] == "matched"
+    _, unknown = match_citations("Evidence supports this [S9].", [], _sources())
+    assert {item[0] for item in unknown.values()} == {"ambiguous"}
     _, no_source = match_citations("I cannot verify this answer.", [], _sources())
     assert {item[0] for item in no_source.values()} == {"unverified"}
     _, external_source = match_citations("See https://external.example/report.", [], _sources())
@@ -108,6 +114,16 @@ def test_unextracted_candidates_are_not_negative_labels_and_model_declarations_a
     assert any(row["reference_type"] == "model_declared" and row["reference_text"] == "S2"
                and row["match_status"] == "unverified" for row in declared)
     assert mismatch[12][0] == "ambiguous"
+
+
+def test_stored_answer_reassessment_uses_inline_evidence_without_mutating_labels():
+    from app.training_data.reassessment import PARSER_VERSION, reassess_answer
+
+    result = reassess_answer("Supported by [S2].", _sources())
+    assert result[12]["automatic_label"] == "cited"
+    assert result[11]["automatic_label"] == "uncited"
+    assert result[12]["parser_version"] == PARSER_VERSION
+    assert result[12]["citation_evidence"][0]["reference_text"] == "S2"
 
 
 class FakeAnswerer:
