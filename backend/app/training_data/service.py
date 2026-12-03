@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
 from app.ge.brave_search_provider import BraveSearchProvider
+from app.ge.wikimedia_search_provider import WikimediaSearchProvider
 from app.ge.exa_search_provider import ExaSearchProvider
 from app.ge.google_search_provider import GoogleSearchProvider
 from app.ge.search_provider_factory import build_search_provider
@@ -40,6 +41,7 @@ def provider_options():
     return [
         {"id": "exa", "configured": bool(settings.EXA_API_KEY), "top_k_limit": min(10, settings.EXA_SEARCH_RESULT_COUNT), "language_policy": "Query text language; Exa auto search has no enforced locale here"},
         {"id": "brave", "configured": bool(settings.BRAVE_SEARCH_API_KEY), "top_k_limit": min(10, settings.BRAVE_SEARCH_RESULT_COUNT), "language_policy": "search_lang; country US"},
+        {"id": "wikimedia", "configured": True, "top_k_limit": 5, "language_policy": "Wikipedia language edition selected by query language; public Action API"},
         {"id": "google", "configured": bool(settings.GOOGLE_SEARCH_API_KEY and settings.GOOGLE_SEARCH_ENGINE_ID), "top_k_limit": 10, "language_policy": "lr=lang_<language>; configured search engine scope"},
     ]
 
@@ -48,6 +50,10 @@ def retrieval_parameters(config):
     if config.provider == "brave":
         return {"count": min(20, settings.BRAVE_SEARCH_RESULT_COUNT), "country": "US",
                 "search_lang": config.language, "requested_count": min(20, settings.BRAVE_SEARCH_RESULT_COUNT),
+                "retained_top_k": config.top_k}
+    if config.provider == "wikimedia":
+        return {"action": "query", "list": "search", "srnamespace": 0,
+                "srlimit": config.top_k, "language": config.language,
                 "retained_top_k": config.top_k}
     if config.provider == "exa":
         return {"numResults": config.top_k, "type": "auto", "language_filter": None}
@@ -105,6 +111,7 @@ def search_provider(name):
     if name == settings.SEARCH_PROVIDER:
         return build_search_provider()
     return {"exa": ExaSearchProvider, "brave": BraveSearchProvider,
+            "wikimedia": WikimediaSearchProvider,
             "google": lambda: GoogleSearchProvider(require_api_credentials=True)}[name]()
 
 
@@ -353,6 +360,9 @@ def iter_research_records(db, job_id, answer_ids, max_review_id, dataset_version
                     "domain": result.evidence.get("domain") or _domain(result.url),
                     "original_rank": result.rank, "title": result.evidence.get("title"),
                     "retrieval_provider": result.evidence.get("retrieval_provider"),
+                    "provider_metadata": result.evidence.get("provider_metadata"),
+                    "source_license": (result.evidence.get("provider_metadata") or {}).get("license"),
+                    "attribution_url": (result.evidence.get("provider_metadata") or {}).get("attribution_url"),
                     "retrieval_parameters": (result.evidence.get("request") or {}).get("parameters"),
                     "retrieved_at": canonical_datetime(result.evidence.get("retrieved_at")),
                     "snapshot_id": snapshot.id if snapshot else None,
@@ -443,6 +453,18 @@ def seal_version(db, job_id):
             "max_review_event_id": max_review_id, "answer_ids": answer_ids,
             "review_policy": "Most recent append-only reviewer event at or before this version; otherwise automatic label remains unreviewed."},
         "deduplication": "Questions normalized within job; normalized URLs captured once per job. Split datasets by URL/content hash to avoid leakage."}
+    if config := (job.config or {}).get("provider"):
+        if config == "wikimedia":
+            manifest["research_design"] = "Controlled-corpus retrieval experiment over Wikimedia Wikipedia; corpus result ranks are not commercial search-engine visibility observations."
+            manifest["source_reuse"] = {
+                "source": "English Wikipedia via Wikimedia Action API and bounded page capture",
+                "content_license": "CC BY-SA 4.0 for Wikipedia text, subject to page-specific notices and exceptions",
+                "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                "attribution": "Each candidate carries its article URL and history URL for contributor attribution; identify page extraction and AI answer as modifications.",
+                "share_alike": "Adapted Wikipedia text and distributed derivatives must comply with CC BY-SA 4.0; this internal mixed dataset is not cleared for redistribution without page-level notice review.",
+                "api_policy": "Sequential, identifiable Action API requests with maxlag and a two-second minimum interval; robots.txt checked for each page.",
+                "researcher_seed_set": "Original researcher-authored questions; no GEO-Bench seed or benchmark ranking used.",
+            }
     manifest["manifest_sha256"] = provenance_hash(manifest)
     version = Version(id=version_id, job_id=job_id, fingerprint=fingerprint, max_record_id=max_id, manifest=manifest)
     db.add(version)

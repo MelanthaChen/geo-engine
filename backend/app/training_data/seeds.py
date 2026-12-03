@@ -11,6 +11,7 @@ from pathlib import Path
 
 DATASET_VERSION = "geo-bench-test-v1"
 DATA_PATH = Path(__file__).resolve().parents[2] / "experiment_dataset" / "geo_bench" / "test.jsonl"
+RESEARCHER_SEED_PATH = Path(__file__).resolve().parent / "data" / "researcher_authored_wiki_pilot_v1.json"
 INTENT_TAGS = {"informational", "comparison", "commercial", "transactional", "navigational", "how_to", "troubleshooting"}
 
 
@@ -21,6 +22,31 @@ def normalize_query(text: str) -> str:
 
 def stable_query_id(text: str) -> str:
     return "geobench_" + hashlib.sha256(normalize_query(text).encode("utf-8")).hexdigest()[:24]
+
+
+def load_researcher_seed_set(path: Path = RESEARCHER_SEED_PATH) -> dict:
+    """Load a fixed, locally authored seed set without consulting GEO-Bench."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    seed_set_id = str(payload["seed_set_id"])
+    items, seen = [], set()
+    for item in payload.get("items", []):
+        query = str(item.get("query") or "").strip()
+        normalized = normalize_query(query)
+        if not normalized or normalized in seen:
+            raise ValueError("Researcher seed set contains an empty or duplicate query")
+        seen.add(normalized)
+        items.append({"query": query, "query_id": "researcher_" + hashlib.sha256(normalized.encode()).hexdigest()[:24],
+            "category": str(item.get("category") or "general"), "intent": str(item.get("intent") or "informational"),
+            "source": "researcher_authored", "license": payload.get("license_note"),
+            "provenance": {"seed_set_id": seed_set_id, "source": "researcher_authored",
+                "authorship": payload.get("authorship"), "authored_for": payload.get("authored_for"),
+                "seed_set_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "third_party_query_dataset": None}})
+    if not items:
+        raise ValueError("Researcher seed set is empty")
+    return {"seed_set_id": seed_set_id, "items": items, "authorship": payload.get("authorship"),
+        "license_note": payload.get("license_note"),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
 def load_seeds(path: Path = DATA_PATH) -> list[dict]:

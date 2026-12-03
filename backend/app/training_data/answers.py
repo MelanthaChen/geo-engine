@@ -39,15 +39,36 @@ class OllamaAnswerProvider:
     engine: str = "ollama"
 
     def generate(self, *, prompt: str, configuration: dict) -> dict:
-        response = requests.post(f"{self.base_url.rstrip('/')}/api/generate", json={
-            "model": self.model_version, "prompt": prompt, "stream": False,
-            "format": "json", "options": {"temperature": 0, "seed": configuration.get("seed", 1729)},
-        }, timeout=(5, configuration.get("timeout_seconds", 600)))
+        request_payload = {
+            "model": self.model_version, "messages": [{"role": "user", "content": prompt}], "stream": False,
+            "think": False,
+            "options": {"temperature": configuration.get("temperature", 0.2),
+                "seed": configuration.get("seed", 1729),
+                "num_ctx": configuration.get("num_ctx", 4096),
+                "repeat_penalty": configuration.get("repeat_penalty", 1.15),
+                "repeat_last_n": configuration.get("repeat_last_n", 128),
+                "num_predict": configuration.get("max_output_tokens", 300)},
+        }
+        if configuration.get("json_mode", False):
+            request_payload["format"] = "json"
+        response = requests.post(f"{self.base_url.rstrip('/')}/api/chat", json=request_payload,
+            timeout=(5, configuration.get("timeout_seconds", 600)))
         response.raise_for_status()
         payload = response.json()
-        output = json.loads(payload.get("response") or "{}")
+        raw_output = ((payload.get("message") or {}).get("content") or "").strip()
+        try:
+            output = json.loads(raw_output or "{}")
+        except json.JSONDecodeError:
+            output = {"answer": raw_output, "citations": sorted(set(re.findall(r"\[(S\d+)\]", raw_output)))}
+        if isinstance(output, dict) and isinstance(output.get("answer"), str) and not isinstance(output.get("citations"), list):
+            output["citations"] = sorted(set(re.findall(r"\[(S\d+)\]", output["answer"])))
         if not isinstance(output, dict) or not isinstance(output.get("answer"), str) or not isinstance(output.get("citations"), list):
             raise ValueError("Ollama response did not match the citation JSON contract")
+        if not output["answer"].strip():
+            raise ValueError("Ollama returned an empty answer")
+        output["_ollama_metrics"] = {key: payload.get(key) for key in (
+            "total_duration", "load_duration", "prompt_eval_count", "prompt_eval_duration",
+            "eval_count", "eval_duration") if payload.get(key) is not None}
         return output
 
 
@@ -76,10 +97,14 @@ def _domain(url: str) -> str | None:
     return urlparse(url).hostname
 
 
-def make_prompt(query: str, sources: list[dict]) -> str:
+def make_prompt(query: str, sources: list[dict], *, source_char_limit: int = 800) -> str:
     evidence = [{key: source[key] for key in ("source_id", "url", "title", "content")}
                 for source in sources]
-    evidence = [{**row, "content": row["content"][:5000]} for row in evidence]
+    # Keep the prompt comfortably within small local models' context windows.
+    # The full captured content remains in the immutable source context; only
+    # this prompt view is bounded.
+    source_char_limit = max(200, min(int(source_char_limit), 5000))
+    evidence = [{**row, "content": row["content"][:source_char_limit]} for row in evidence]
     return ("Answer the question using only the provided retrieved sources. Cite every supported claim inline "
         "using the exact source marker [S<number>]. Return only JSON with keys answer (string) and citations "
         "(array of source marker strings actually cited in answer). Do not include a marker unless it appears "
@@ -111,14 +136,28 @@ def match_citations(answer_text: str, declared_citations: list, sources: list[di
     has_unmatched_reference = any(source_id is None for _, _, source_id in source_refs)
     citations = []
     matches_by_result: dict[int, tuple[str, str]] = {}
+    ambiguous_targets: set[int] = set()
+    declared_targets = {by_id[item]["result_id"] for item in declared if item in by_id and item not in marker_set}
     for index, (reference, kind, source_id) in enumerate(source_refs):
         source = by_id.get(source_id) if source_id else None
-        status = "matched" if source and (kind == "url" or valid_declaration) else "ambiguous" if source_id is None or not valid_declaration else "unverified"
+        status = "matched" if source and (kind == "url" or valid_declaration) else (
+            "ambiguous" if source_id is None or not valid_declaration else "unverified")
         if source and status == "matched":
             matches_by_result[source["result_id"]] = (status, reference)
+        elif source and status == "ambiguous":
+            ambiguous_targets.add(source["result_id"])
         citations.append({"citation_index": index, "reference_text": reference, "reference_type": kind,
             "matched_result_id": source["result_id"] if source and status == "matched" else None,
             "match_status": status, "answer_span": _marker_span(answer_text, reference, kind)})
+    # Preserve model-declared citations that were not actually marked inline.
+    # They are evidence about the model's response, but are not treated as
+    # citations in the answer without a corresponding marker or exact URL.
+    for item in dict.fromkeys(declared):
+        if item in marker_set:
+            continue
+        citations.append({"citation_index": len(citations), "reference_text": item,
+            "reference_type": "model_declared", "matched_result_id": None,
+            "match_status": "unverified" if item in by_id else "ambiguous", "answer_span": None})
     # With no explicit citation evidence, absence is not proof of absence: the
     # model may have cited by title or omitted a marker, so leave it unverified.
     no_refs = not markers and not declared and not re.search(r"https?://", answer_text)
@@ -129,6 +168,18 @@ def match_citations(answer_text: str, declared_citations: list, sources: list[di
         elif source["result_id"] in matches_by_result:
             label = "cited"
             reason = "explicit_answer_marker_or_exact_candidate_url"
+        elif source["result_id"] in ambiguous_targets:
+            label = "ambiguous"
+            reason = "answer_marker_conflicts_with_model_declared_citations"
+        elif source["result_id"] in declared_targets:
+            label = "ambiguous"
+            reason = "model_declared_source_not_explicitly_cited_in_answer"
+        elif not (source.get("content") or "").strip():
+            label = "unverified"
+            reason = "candidate_content_unavailable_for_citation_assessment"
+        elif has_unmatched_reference:
+            label = "ambiguous"
+            reason = "answer_contains_a_reference_not_matched_to_a_retrieved_candidate"
         elif no_refs and valid_declaration:
             label = "unverified"
             reason = "no_explicit_citation_evidence_to_distinguish_uncited_from_unextracted"
@@ -136,7 +187,7 @@ def match_citations(answer_text: str, declared_citations: list, sources: list[di
             label = "uncited"
             reason = "candidate_not_in_explicit_answer_citation_set"
         else:
-            label = "ambiguous"
+            label = "unverified"
             reason = "citation_extraction_or_source_attribution_not_conclusive"
         matches_by_result[source["result_id"]] = (label, reason)
     return citations, matches_by_result
@@ -156,9 +207,17 @@ def _marker_span(answer: str, reference: str, kind: str) -> str | None:
     return reference
 
 
-def generate_answers(db, job_id: str, *, provider: AnswerProvider, configuration: dict | None = None) -> dict:
+def generate_answers(db, job_id: str, *, provider: AnswerProvider, configuration: dict | None = None,
+                     question_ids: set[int] | list[int] | None = None) -> dict:
     configuration = configuration or {"seed": 1729, "temperature": 0, "prompt_version": PROMPT_VERSION}
-    questions = db.query(Question).filter_by(job_id=job_id, status="collected").order_by(Question.id).all()
+    question_query = db.query(Question).filter_by(job_id=job_id, status="collected")
+    if question_ids is not None:
+        requested_ids = set(question_ids)
+        if not requested_ids:
+            return {"created": 0, "skipped": 0, "failed": 0,
+                "answer_contexts": db.query(Answer).filter_by(job_id=job_id, status="complete").count()}
+        question_query = question_query.filter(Question.id.in_(requested_ids))
+    questions = question_query.order_by(Question.id).all()
     created = skipped = failed = 0
     for question in questions:
         prior = (db.query(Answer).filter_by(question_id=question.id, engine=provider.engine,
@@ -174,7 +233,8 @@ def generate_answers(db, job_id: str, *, provider: AnswerProvider, configuration
             db.commit()
         attempt_number = (max(row.attempt_number for row in prior) + 1) if prior else 1
         sources = build_source_context(db, question)
-        prompt = make_prompt(question.text, sources)
+        prompt = make_prompt(question.text, sources,
+            source_char_limit=configuration.get("source_char_limit", 800))
         prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
         source_hash = provenance_hash(sources)
         query_id = (question.generation or {}).get("query_id")
@@ -195,11 +255,14 @@ def generate_answers(db, job_id: str, *, provider: AnswerProvider, configuration
             continue
         try:
             output = provider.generate(prompt=prompt, configuration=configuration)
+            model_metrics = output.pop("_ollama_metrics", None)
             answer_text = output["answer"].strip()
             citations, labels = match_citations(answer_text, output["citations"], sources)
             answer_row._allow_evidence_finalize = True
             answer_row.answer_text = answer_text
             answer_row.citations = citations
+            if model_metrics:
+                answer_row.configuration = {**configuration, "inference_metrics": model_metrics}
             answer_row.status = "complete"
             answer_row.generated_at = datetime.now(timezone.utc)
             answer_row.answer_sha256 = hashlib.sha256(answer_text.encode()).hexdigest()
@@ -207,6 +270,7 @@ def generate_answers(db, job_id: str, *, provider: AnswerProvider, configuration
                 "query_id": query_id, "engine": provider.engine,
                 "model_version": provider.model_version, "prompt_version": prompt_version,
                 "prompt_sha256": prompt_hash, "source_context_sha256": source_hash,
+                "configuration": answer_row.configuration,
                 "answer_sha256": answer_row.answer_sha256, "generated_at": answer_row.generated_at.isoformat()})
             db.flush()
             for source in sources:
@@ -294,19 +358,28 @@ def answer_payload(db, answer: Answer, *, include_context: bool = True) -> dict:
 
 
 def review_queue(db, job_id: str, limit: int = 30) -> list[dict]:
-    rows = (db.query(CandidateLabel).filter_by(job_id=job_id).order_by(CandidateLabel.id).all())
+    rows = (db.query(CandidateLabel, Result, Record, Snapshot)
+        .join(Result, Result.id == CandidateLabel.result_id)
+        .outerjoin(Record, Record.result_id == Result.id)
+        .outerjoin(Snapshot, Snapshot.id == Record.snapshot_id)
+        .filter(CandidateLabel.job_id == job_id).order_by(CandidateLabel.id).all())
     eligible = []
-    for row in rows:
+    for row, _result, _record, snapshot in rows:
         if current_review(db, row.id):
             continue
-        priority = 0 if row.automatic_label == "ambiguous" else 1
+        extracted = (snapshot.evidence or {}).get("extracted") if snapshot else None
+        content_unavailable = not (isinstance(extracted, dict) and str(extracted.get("main_content") or "").strip())
+        priority = 0 if row.automatic_label == "ambiguous" or content_unavailable else 1
         sample = int(hashlib.sha256(row.id.encode()).hexdigest()[:8], 16) % 10
         if priority == 0 or sample == 0:
-            eligible.append((priority, row.id, row))
+            reason = "candidate_content_unavailable" if content_unavailable else (
+                "citation_attribution_ambiguous" if row.automatic_label == "ambiguous" else "representative_sample")
+            eligible.append((priority, row.id, row, reason))
     eligible.sort(key=lambda value: (value[0], value[1]))
     return [{"id": row.id, "answer_id": row.answer_id, "result_id": row.result_id,
              "automatic_label": row.automatic_label, "evidence": row.evidence,
-             "provenance_sha256": row.provenance_sha256} for _, _, row in eligible[:limit]]
+             "review_reason": reason, "provenance_sha256": row.provenance_sha256
+             } for _, _, row, reason in eligible[:limit]]
 
 
 def quality_summary(db, job_id: str) -> dict:

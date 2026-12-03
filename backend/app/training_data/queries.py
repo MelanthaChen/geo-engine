@@ -45,7 +45,7 @@ class CollectionConfig(BaseModel):
     seed_sampling_seed: int = 1729
     seed_stratify_by: str = "category"
     seed_terms_reviewed: bool = False
-    provider: Literal["exa", "brave", "google"] = "exa"
+    provider: Literal["exa", "brave", "google", "wikimedia"] = "exa"
     top_k: int = Field(default=5, ge=1, le=10)
     max_search_calls: int = Field(default=20, ge=1, le=10000)
     delay_seconds: float = Field(default=2, ge=1, le=60)
@@ -79,7 +79,8 @@ def generate_questions(config):
     def candidates():
         for seed in config.seed_questions:
             metadata = metadata_by_query.get(normalized_question(seed), {})
-            yield seed, "geo_bench_seed" if metadata else "seed", metadata.get("intent", "benchmark_seed"), metadata.get("category", "GEO-Bench")
+            default_source = "geo_bench_seed" if metadata.get("provenance", {}).get("dataset") == "GEO-Bench" else "seed"
+            yield seed, metadata.get("source", default_source), metadata.get("intent", "benchmark_seed"), metadata.get("category", "GEO-Bench")
         # Interleave topic/intent before varying phrasing, for diversity at small counts.
         topics = [config.topic, *[f"{config.topic}: {category}" for category in config.categories]]
         for context, variant, topic, intent in product(CONTEXTS[config.language], range(4), topics, config.intents):
@@ -95,10 +96,11 @@ def generate_questions(config):
             "policy": POLICY, "source": source, "intent": intent, "category": topic,
             "language": config.language, "observed_search_demand": False,
             "query_id": query_id,
-            **({"seed_provenance": seed_metadata.get("provenance"), "seed_tags": seed_metadata.get("tags"),
+            **({"seed_provenance": seed_metadata.get("provenance"), "seed_tags": seed_metadata.get("tags", []),
                "sample_stratum": seed_metadata.get("sample_stratum"),
                "source_sugg_idxs": seed_metadata.get("source_sugg_idxs", []),
-               "source_urls": seed_metadata.get("source_urls", [])} if seed_metadata else {}),
+               "source_urls": seed_metadata.get("source_urls", []),
+               "seed_license": seed_metadata.get("license")} if seed_metadata else {}),
         }}
         count += 1
         if count >= config.query_count:

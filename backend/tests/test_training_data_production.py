@@ -77,8 +77,8 @@ def test_geo_seed_metadata_survives_question_creation(db):
 
 
 def _sources():
-    return [{"source_id": "S1", "result_id": 11, "url": "https://a.example/one", "rank": 1},
-            {"source_id": "S2", "result_id": 12, "url": "https://b.example/two", "rank": 2}]
+    return [{"source_id": "S1", "result_id": 11, "url": "https://a.example/one", "rank": 1, "content": "source one"},
+            {"source_id": "S2", "result_id": 12, "url": "https://b.example/two", "rank": 2, "content": "source two"}]
 
 
 def test_citations_require_explicit_answer_reference_and_conflicts_are_ambiguous():
@@ -95,6 +95,19 @@ def test_citations_require_explicit_answer_reference_and_conflicts_are_ambiguous
     citation_rows, duplicate = match_citations("See https://a.example/one.", [], duplicate_url)
     assert citation_rows[0]["match_status"] == "ambiguous"
     assert duplicate[11][0] == duplicate[13][0] == "ambiguous"
+
+
+def test_unextracted_candidates_are_not_negative_labels_and_model_declarations_are_retained():
+    sources = _sources()
+    sources[0]["content"] = ""
+    citations, labels = match_citations("Evidence supports this [S2].", ["S2"], sources)
+    assert labels[11] == ("unverified", "candidate_content_unavailable_for_citation_assessment")
+    assert labels[12][0] == "cited"
+
+    declared, mismatch = match_citations("I cannot verify this answer.", ["S2"], _sources())
+    assert any(row["reference_type"] == "model_declared" and row["reference_text"] == "S2"
+               and row["match_status"] == "unverified" for row in declared)
+    assert mismatch[12][0] == "ambiguous"
 
 
 class FakeAnswerer:

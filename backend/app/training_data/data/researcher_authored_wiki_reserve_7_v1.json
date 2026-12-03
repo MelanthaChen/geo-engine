@@ -1,0 +1,43 @@
+{
+  "seed_set_id": "researcher-authored-wiki-reserve-7-v1",
+  "authored_for": "Seven additional original queries reserved for the final cumulative 300-query milestone.",
+  "authorship": "Researcher-authored for this GEO research pilot; no GEO-Bench or other third-party query dataset used.",
+  "license_note": "Internal pilot query text; no separate redistribution license is asserted for the seed wording.",
+  "items": [
+    {
+      "query": "What are the differences between a public market and a supermarket?",
+      "category": "retail geography",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do regional authorities coordinate maintenance of roads crossing local boundaries?",
+      "category": "regional governance",
+      "intent": "informational"
+    },
+    {
+      "query": "What information helps residents understand a proposed zoning change?",
+      "category": "civic information",
+      "intent": "informational"
+    },
+    {
+      "query": "How do water utilities locate leaks in buried distribution pipes?",
+      "category": "water operations",
+      "intent": "informational"
+    },
+    {
+      "query": "Which design features help a public building remain usable during a power outage?",
+      "category": "resilient infrastructure",
+      "intent": "informational"
+    },
+    {
+      "query": "How can a city compare the maintenance needs of different street trees?",
+      "category": "urban forestry",
+      "intent": "how_to"
+    },
+    {
+      "query": "What should be considered when planning a new public library branch?",
+      "category": "library planning",
+      "intent": "informational"
+    }
+  ]
+}

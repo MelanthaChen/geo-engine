@@ -19,7 +19,7 @@ from app.services.website_audit.extractor import extract_page, normalized_conten
 from app.services.website_audit.evidence import json_ld_payloads
 from app.training_data.models import now
 
-USER_AGENT = "GEOResearchCollector/1.0"
+USER_AGENT = "GEOResearchCollector/1.0 (+https://github.com/MelanthaChen/geo-engine)"
 MAX_BYTES = 2_000_000
 
 
@@ -97,8 +97,9 @@ def bounded_get(url):
 
 class PolicyFetcher:
     def __init__(self, config, get=bounded_get, sleep=time.sleep, *, clock=time.time, cooldowns=None,
-                 persist_cooldown=None, load_cooldown=None):
+                 persist_cooldown=None, load_cooldown=None, user_agent=USER_AGENT):
         self.config, self.get, self.sleep, self.clock = config, get, sleep, clock
+        self.user_agent = user_agent
         self.persist_cooldown = persist_cooldown
         self.load_cooldown = load_cooldown
         self.cooldowns = cooldowns if cooldowns is not None else {}
@@ -187,7 +188,7 @@ class PolicyFetcher:
 
     def capture(self, url):
         evidence = {"source_url": url, "captured_at": now().isoformat(), "method": "bounded-http-v1",
-                    "raw_html": None, "extracted": None, "status": "unavailable", "policy": {"user_agent": USER_AGENT}}
+                    "raw_html": None, "extracted": None, "status": "unavailable", "policy": {"user_agent": self.user_agent}}
         try:
             url = normalize_url(url)
             host = canonical_host(urlsplit(url).hostname or "")
@@ -206,11 +207,11 @@ class PolicyFetcher:
             if status == 200:
                 parser = RobotFileParser()
                 parser.parse(robots.splitlines())
-                if not parser.can_fetch(USER_AGENT, url):
+                if not parser.can_fetch(self.user_agent, url):
                     raise ValueError("robots.txt disallows collection")
-                delay = parser.crawl_delay(USER_AGENT) or 0
+                delay = parser.crawl_delay(self.user_agent) or 0
                 origin = self.origin(robots_url)
-                request_rate = parser.request_rate(USER_AGENT)
+                request_rate = parser.request_rate(self.user_agent)
                 if request_rate:
                     delay = max(delay, request_rate.seconds / request_rate.requests)
                 if delay > 60:

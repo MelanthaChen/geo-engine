@@ -14,7 +14,37 @@ depends_on = None
 
 
 def upgrade():
-    op.create_table(
+    bind = op.get_bind()
+
+    def create_or_validate_table(name, *elements):
+        inspector = sa.inspect(bind)
+        if not inspector.has_table(name):
+            op.create_table(name, *elements)
+            return
+        expected = {item.name for item in elements if isinstance(item, sa.Column)}
+        actual = {item["name"] for item in inspector.get_columns(name)}
+        if not expected <= actual:
+            raise RuntimeError(f"Existing {name} table is missing expected columns: {sorted(expected - actual)}")
+
+    def create_index_if_missing(name, table, columns):
+        indexes = {item["name"] for item in sa.inspect(bind).get_indexes(table)}
+        if name not in indexes:
+            op.create_index(name, table, columns)
+
+    def create_unique_if_missing(name, table, columns):
+        constraints = {item["name"] for item in sa.inspect(bind).get_unique_constraints(table)}
+        if name not in constraints:
+            op.create_unique_constraint(name, table, columns)
+
+    def create_trigger_if_missing(name, table, function):
+        found = bind.execute(sa.text(
+            "SELECT 1 FROM pg_trigger WHERE tgname = :name AND tgrelid = to_regclass(:table) AND NOT tgisinternal"
+        ), {"name": name, "table": table}).first()
+        if not found:
+            op.execute(f"CREATE TRIGGER {name} BEFORE UPDATE OR DELETE ON {table} "
+                       f"FOR EACH ROW EXECUTE FUNCTION {function}()")
+
+    create_or_validate_table(
         "geo_collection_answers",
         sa.Column("id", sa.String(36), primary_key=True),
         sa.Column("job_id", sa.String(36), sa.ForeignKey("geo_collection_jobs.id"), nullable=False),
@@ -36,12 +66,12 @@ def upgrade():
         sa.Column("error", sa.Text()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     )
-    op.create_index("ix_geo_collection_answers_job_id", "geo_collection_answers", ["job_id"])
-    op.create_index("ix_geo_collection_answers_question_id", "geo_collection_answers", ["question_id"])
-    op.create_index("ix_geo_collection_answers_status", "geo_collection_answers", ["status"])
-    op.create_unique_constraint("uq_geo_answer_attempt", "geo_collection_answers",
+    create_index_if_missing("ix_geo_collection_answers_job_id", "geo_collection_answers", ["job_id"])
+    create_index_if_missing("ix_geo_collection_answers_question_id", "geo_collection_answers", ["question_id"])
+    create_index_if_missing("ix_geo_collection_answers_status", "geo_collection_answers", ["status"])
+    create_unique_if_missing("uq_geo_answer_attempt", "geo_collection_answers",
         ["question_id", "engine", "model_version", "attempt_number"])
-    op.create_table(
+    create_or_validate_table(
         "geo_collection_candidate_labels",
         sa.Column("id", sa.String(36), primary_key=True),
         sa.Column("job_id", sa.String(36), sa.ForeignKey("geo_collection_jobs.id"), nullable=False),
@@ -55,8 +85,9 @@ def upgrade():
         sa.UniqueConstraint("answer_id", "result_id", name="uq_geo_candidate_label"),
     )
     for name, column in (("job_id", "job_id"), ("answer_id", "answer_id"), ("result_id", "result_id")):
-        op.create_index(f"ix_geo_collection_candidate_labels_{name}", "geo_collection_candidate_labels", [column])
-    op.create_table(
+        create_index_if_missing(f"ix_geo_collection_candidate_labels_{name}", "geo_collection_candidate_labels", [column])
+    create_unique_if_missing("uq_geo_candidate_label", "geo_collection_candidate_labels", ["answer_id", "result_id"])
+    create_or_validate_table(
         "geo_collection_citations",
         sa.Column("id", sa.String(36), primary_key=True),
         sa.Column("answer_id", sa.String(36), sa.ForeignKey("geo_collection_answers.id"), nullable=False),
@@ -69,8 +100,9 @@ def upgrade():
         sa.Column("provenance_sha256", sa.String(64), nullable=False),
         sa.UniqueConstraint("answer_id", "citation_index", name="uq_geo_answer_citation"),
     )
-    op.create_index("ix_geo_collection_citations_answer_id", "geo_collection_citations", ["answer_id"])
-    op.create_table(
+    create_index_if_missing("ix_geo_collection_citations_answer_id", "geo_collection_citations", ["answer_id"])
+    create_unique_if_missing("uq_geo_answer_citation", "geo_collection_citations", ["answer_id", "citation_index"])
+    create_or_validate_table(
         "geo_collection_review_events",
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("candidate_label_id", sa.String(36), sa.ForeignKey("geo_collection_candidate_labels.id"), nullable=False),
@@ -81,15 +113,14 @@ def upgrade():
         sa.Column("provenance_sha256", sa.String(64), nullable=False),
         sa.Column("reviewed_at", sa.DateTime(timezone=True), nullable=False),
     )
-    op.create_index("ix_geo_collection_review_events_candidate_label_id", "geo_collection_review_events", ["candidate_label_id"])
+    create_index_if_missing("ix_geo_collection_review_events_candidate_label_id", "geo_collection_review_events", ["candidate_label_id"])
     if op.get_bind().dialect.name == "postgresql":
-        op.execute("""CREATE FUNCTION geo_collection_research_immutable() RETURNS trigger AS $$
+        op.execute("""CREATE OR REPLACE FUNCTION geo_collection_research_immutable() RETURNS trigger AS $$
         BEGIN RAISE EXCEPTION 'GEO research answer, label and review evidence is immutable'; END;
         $$ LANGUAGE plpgsql""")
         for table in ("geo_collection_candidate_labels", "geo_collection_citations", "geo_collection_review_events"):
-            op.execute(f"CREATE TRIGGER preserve_research_evidence BEFORE UPDATE OR DELETE ON {table} "
-                       "FOR EACH ROW EXECUTE FUNCTION geo_collection_research_immutable()")
-        op.execute("""CREATE FUNCTION geo_collection_answer_evidence_immutable() RETURNS trigger AS $$
+            create_trigger_if_missing("preserve_research_evidence", table, "geo_collection_research_immutable")
+        op.execute("""CREATE OR REPLACE FUNCTION geo_collection_answer_evidence_immutable() RETURNS trigger AS $$
         BEGIN
           IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'GEO answer evidence is immutable'; END IF;
           IF OLD.status = 'requesting' AND OLD.answer_text IS NULL AND NEW.status = 'complete'
@@ -106,8 +137,8 @@ def upgrade():
           END IF;
           RETURN NEW;
         END; $$ LANGUAGE plpgsql""")
-        op.execute("CREATE TRIGGER preserve_answer_artifact BEFORE UPDATE OR DELETE ON geo_collection_answers "
-                   "FOR EACH ROW EXECUTE FUNCTION geo_collection_answer_evidence_immutable()")
+        create_trigger_if_missing("preserve_answer_artifact", "geo_collection_answers",
+            "geo_collection_answer_evidence_immutable")
 
 
 def downgrade():

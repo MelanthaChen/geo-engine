@@ -1,0 +1,508 @@
+{
+  "seed_set_id": "researcher-authored-wiki-batch-100-v1",
+  "authored_for": "Cumulative 200-query controlled-corpus GEO pilot; queries 101–200 are new and distinct from earlier pilot batches.",
+  "authorship": "Researcher-authored for this GEO research pilot; no GEO-Bench or other third-party query dataset used.",
+  "license_note": "Internal pilot query text; no separate redistribution license is asserted for the seed wording.",
+  "items": [
+    {
+      "query": "How do scientists use isotope ratios to trace the origin of groundwater?",
+      "category": "hydrology",
+      "intent": "informational"
+    },
+    {
+      "query": "What distinguishes a tornado from a waterspout?",
+      "category": "meteorology",
+      "intent": "comparison"
+    },
+    {
+      "query": "How are underground cave passages mapped safely?",
+      "category": "cave science",
+      "intent": "how_to"
+    },
+    {
+      "query": "What evidence helps historians trace ancient trade routes?",
+      "category": "economic history",
+      "intent": "informational"
+    },
+    {
+      "query": "How do grape growers manage water stress in vineyards?",
+      "category": "viticulture",
+      "intent": "how_to"
+    },
+    {
+      "query": "Why were Roman aqueducts built with gradual slopes?",
+      "category": "engineering history",
+      "intent": "informational"
+    },
+    {
+      "query": "What is the difference between an asteroid and a comet?",
+      "category": "astronomy",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do scientists estimate the depth of a lake?",
+      "category": "limnology",
+      "intent": "informational"
+    },
+    {
+      "query": "Which factors influence the durability of a timber bridge?",
+      "category": "structural engineering",
+      "intent": "informational"
+    },
+    {
+      "query": "How do seed banks preserve genetic diversity in crops?",
+      "category": "agricultural science",
+      "intent": "informational"
+    },
+    {
+      "query": "What roles do standards organizations play in technology markets?",
+      "category": "technology governance",
+      "intent": "informational"
+    },
+    {
+      "query": "How can a nonprofit evaluate whether a public program reached its intended audience?",
+      "category": "program evaluation",
+      "intent": "how_to"
+    },
+    {
+      "query": "What distinguishes a credit union from a commercial bank?",
+      "category": "financial institutions",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do central banks influence short-term interest rates?",
+      "category": "macroeconomics",
+      "intent": "informational"
+    },
+    {
+      "query": "Which business records help a cooperative track member ownership?",
+      "category": "cooperative management",
+      "intent": "informational"
+    },
+    {
+      "query": "What are the tradeoffs between leasing equipment and purchasing it?",
+      "category": "business finance",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do public companies report changes in their financial position?",
+      "category": "accounting",
+      "intent": "informational"
+    },
+    {
+      "query": "What makes a market a natural monopoly?",
+      "category": "industrial economics",
+      "intent": "informational"
+    },
+    {
+      "query": "How do shipping containers reduce delays during cargo transfers?",
+      "category": "supply chains",
+      "intent": "informational"
+    },
+    {
+      "query": "Which indicators can show whether a local tourism economy is seasonal?",
+      "category": "tourism economics",
+      "intent": "informational"
+    },
+    {
+      "query": "How do community land trusts keep housing affordable over time?",
+      "category": "housing policy",
+      "intent": "informational"
+    },
+    {
+      "query": "What should a public agency include in a plain-language service notice?",
+      "category": "public communication",
+      "intent": "how_to"
+    },
+    {
+      "query": "How does a university technology transfer office license inventions?",
+      "category": "innovation policy",
+      "intent": "informational"
+    },
+    {
+      "query": "What differences matter when comparing a franchise with an independent business?",
+      "category": "entrepreneurship",
+      "intent": "comparison"
+    },
+    {
+      "query": "How can a small organization document the steps in a procurement decision?",
+      "category": "organizational management",
+      "intent": "how_to"
+    },
+    {
+      "query": "What is the difference between a budget deficit and public debt?",
+      "category": "public finance",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do labor unions negotiate collective agreements?",
+      "category": "labor relations",
+      "intent": "informational"
+    },
+    {
+      "query": "Which factors influence the location of a wholesale market?",
+      "category": "market geography",
+      "intent": "informational"
+    },
+    {
+      "query": "How do patent systems differ from copyright systems?",
+      "category": "intellectual property",
+      "intent": "comparison"
+    },
+    {
+      "query": "What information helps a local business assess its dependence on one supplier?",
+      "category": "supply risk",
+      "intent": "informational"
+    },
+    {
+      "query": "How do translators preserve tone when adapting a public information campaign?",
+      "category": "translation studies",
+      "intent": "informational"
+    },
+    {
+      "query": "What makes a historical map useful for studying changes in city boundaries?",
+      "category": "historical geography",
+      "intent": "informational"
+    },
+    {
+      "query": "How do sign languages express spatial relationships?",
+      "category": "linguistics",
+      "intent": "informational"
+    },
+    {
+      "query": "Which features help a community radio station serve multilingual audiences?",
+      "category": "community media",
+      "intent": "informational"
+    },
+    {
+      "query": "How can a museum explain uncertainty in the history of an artifact?",
+      "category": "museum interpretation",
+      "intent": "how_to"
+    },
+    {
+      "query": "What are the differences between oral history and archival history?",
+      "category": "historical methods",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do book conservation specialists repair brittle paper?",
+      "category": "conservation practice",
+      "intent": "informational"
+    },
+    {
+      "query": "Why do architectural styles change when construction materials become widely available?",
+      "category": "architecture history",
+      "intent": "informational"
+    },
+    {
+      "query": "What can inscriptions reveal about trade and literacy in an ancient city?",
+      "category": "epigraphy",
+      "intent": "informational"
+    },
+    {
+      "query": "How do public broadcasters distinguish news reporting from opinion programming?",
+      "category": "media studies",
+      "intent": "informational"
+    },
+    {
+      "query": "What is the difference between an opera and a musical theatre production?",
+      "category": "performing arts",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do filmmakers use storyboards to plan a scene?",
+      "category": "film production",
+      "intent": "how_to"
+    },
+    {
+      "query": "Which design elements make a community exhibition accessible to visitors?",
+      "category": "exhibition design",
+      "intent": "informational"
+    },
+    {
+      "query": "How do oral traditions preserve knowledge across generations?",
+      "category": "cultural heritage",
+      "intent": "informational"
+    },
+    {
+      "query": "What makes a historical source a primary source for a particular research question?",
+      "category": "research methods",
+      "intent": "informational"
+    },
+    {
+      "query": "How do libraries decide which digital formats to preserve?",
+      "category": "library science",
+      "intent": "informational"
+    },
+    {
+      "query": "What differences exist between a public art commission and a private collection?",
+      "category": "arts policy",
+      "intent": "comparison"
+    },
+    {
+      "query": "How can a festival reduce waste while serving large audiences?",
+      "category": "event management",
+      "intent": "how_to"
+    },
+    {
+      "query": "Why do place names change after political borders are redrawn?",
+      "category": "historical linguistics",
+      "intent": "informational"
+    },
+    {
+      "query": "What roles do craft guilds play in the history of skilled work?",
+      "category": "labor history",
+      "intent": "informational"
+    },
+    {
+      "query": "How do databases represent relationships between people, places, and events?",
+      "category": "information science",
+      "intent": "informational"
+    },
+    {
+      "query": "What is the difference between symmetric and asymmetric encryption?",
+      "category": "cybersecurity",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do software maintainers decide whether to deprecate an old interface?",
+      "category": "software engineering",
+      "intent": "informational"
+    },
+    {
+      "query": "Which testing methods help identify defects in a web application?",
+      "category": "quality assurance",
+      "intent": "informational"
+    },
+    {
+      "query": "How do distributed databases handle updates made in multiple regions?",
+      "category": "distributed computing",
+      "intent": "informational"
+    },
+    {
+      "query": "What tradeoffs arise when an organization moves from paper archives to digital records?",
+      "category": "records management",
+      "intent": "comparison"
+    },
+    {
+      "query": "How can a research team document the version of a dataset used in an analysis?",
+      "category": "data provenance",
+      "intent": "how_to"
+    },
+    {
+      "query": "What is the difference between a search index and a relational database index?",
+      "category": "information retrieval",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do content delivery networks reduce delay for website visitors?",
+      "category": "internet infrastructure",
+      "intent": "informational"
+    },
+    {
+      "query": "Which accessibility features help people navigate a complex website?",
+      "category": "web accessibility",
+      "intent": "informational"
+    },
+    {
+      "query": "How do open-source projects coordinate software contributions?",
+      "category": "software communities",
+      "intent": "informational"
+    },
+    {
+      "query": "What information should an organization include in a data retention schedule?",
+      "category": "information governance",
+      "intent": "how_to"
+    },
+    {
+      "query": "How can a digital archive preserve the context of a website capture?",
+      "category": "web archiving",
+      "intent": "informational"
+    },
+    {
+      "query": "What distinguishes a public key certificate from a digital signature?",
+      "category": "cryptography",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do version control systems help teams review changes to documents?",
+      "category": "collaboration tools",
+      "intent": "informational"
+    },
+    {
+      "query": "What factors influence the accuracy of an optical character recognition system?",
+      "category": "document technology",
+      "intent": "informational"
+    },
+    {
+      "query": "How do municipal zoning maps communicate permitted land uses?",
+      "category": "land-use planning",
+      "intent": "informational"
+    },
+    {
+      "query": "Which steps are involved in planning a safe pedestrian crossing?",
+      "category": "street design",
+      "intent": "how_to"
+    },
+    {
+      "query": "What distinguishes a bus rapid transit system from a conventional bus network?",
+      "category": "public transportation",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do ports schedule the movement of ships and cargo?",
+      "category": "port operations",
+      "intent": "informational"
+    },
+    {
+      "query": "What are the tradeoffs between elevated rail and underground rail construction?",
+      "category": "transit infrastructure",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do cities maintain drinking water pipes without interrupting service?",
+      "category": "utility management",
+      "intent": "informational"
+    },
+    {
+      "query": "Which measures help a town prepare its roads for heavy snowfall?",
+      "category": "winter operations",
+      "intent": "informational"
+    },
+    {
+      "query": "How can public agencies compare the lifecycle cost of road materials?",
+      "category": "infrastructure economics",
+      "intent": "how_to"
+    },
+    {
+      "query": "What design features help a railway station accommodate passenger transfers?",
+      "category": "station planning",
+      "intent": "informational"
+    },
+    {
+      "query": "How do building codes address fire safety in high-rise buildings?",
+      "category": "building regulation",
+      "intent": "informational"
+    },
+    {
+      "query": "What is the difference between a combined sewer and a separate sewer system?",
+      "category": "sanitary engineering",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do airports coordinate aircraft movements on the ground?",
+      "category": "aviation operations",
+      "intent": "informational"
+    },
+    {
+      "query": "Which planning choices make emergency shelters accessible to more residents?",
+      "category": "emergency planning",
+      "intent": "informational"
+    },
+    {
+      "query": "How can a city evaluate whether a new street design improved road safety?",
+      "category": "transport evaluation",
+      "intent": "how_to"
+    },
+    {
+      "query": "What factors affect the capacity of a public ferry route?",
+      "category": "water transport",
+      "intent": "informational"
+    },
+    {
+      "query": "How are bridges inspected for hidden structural damage?",
+      "category": "asset management",
+      "intent": "informational"
+    },
+    {
+      "query": "What differences matter when comparing a centralized water utility with community-managed systems?",
+      "category": "water governance",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do cities design curb access for deliveries and passenger pickup?",
+      "category": "curb management",
+      "intent": "informational"
+    },
+    {
+      "query": "Which factors influence the placement of a public bicycle station?",
+      "category": "shared mobility",
+      "intent": "informational"
+    },
+    {
+      "query": "How do transit agencies communicate service disruptions to passengers?",
+      "category": "service communication",
+      "intent": "informational"
+    },
+    {
+      "query": "What information helps planners estimate demand for a new rail line?",
+      "category": "transport planning",
+      "intent": "informational"
+    },
+    {
+      "query": "How do engineers reduce vibration from trains near residential buildings?",
+      "category": "rail engineering",
+      "intent": "informational"
+    },
+    {
+      "query": "What are the tradeoffs between underground utility cables and overhead lines?",
+      "category": "electric infrastructure",
+      "intent": "comparison"
+    },
+    {
+      "query": "How can a neighborhood plan routes for safe walking to school?",
+      "category": "active transportation",
+      "intent": "how_to"
+    },
+    {
+      "query": "Which inspection records help track the condition of public playground equipment?",
+      "category": "public asset safety",
+      "intent": "informational"
+    },
+    {
+      "query": "How do floodgates protect low-lying districts from high tides?",
+      "category": "coastal infrastructure",
+      "intent": "informational"
+    },
+    {
+      "query": "What differences should be considered when comparing district heating and individual boilers?",
+      "category": "thermal networks",
+      "intent": "comparison"
+    },
+    {
+      "query": "How do local governments plan maintenance for public parks?",
+      "category": "municipal management",
+      "intent": "informational"
+    },
+    {
+      "query": "What measures can make a public square comfortable during hot weather?",
+      "category": "public space design",
+      "intent": "informational"
+    },
+    {
+      "query": "How do building energy labels communicate expected energy use?",
+      "category": "energy disclosure",
+      "intent": "informational"
+    },
+    {
+      "query": "What steps help a community compare proposals for a new public facility?",
+      "category": "community planning",
+      "intent": "how_to"
+    },
+    {
+      "query": "How do traffic signals coordinate timing along a busy corridor?",
+      "category": "traffic engineering",
+      "intent": "informational"
+    },
+    {
+      "query": "Which factors influence the location of a neighborhood fire station?",
+      "category": "emergency services",
+      "intent": "informational"
+    },
+    {
+      "query": "How can planners assess whether a park is reachable by public transportation?",
+      "category": "accessibility planning",
+      "intent": "how_to"
+    }
+  ]
+}
