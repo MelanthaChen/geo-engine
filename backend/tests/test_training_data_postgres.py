@@ -170,3 +170,33 @@ def test_concurrent_duplicate_creation_and_queue_lock(postgres):
         one.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": LOCK_ID})
         assert two.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": LOCK_ID}).scalar() is True
         two.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": LOCK_ID})
+
+
+def test_experiment_provenance_migration_is_additive_and_outreach_independent():
+    """The new head changes only GEO Engine's existing experiments table."""
+    engine = create_engine(URL)
+    schema = "geo_migration_" + uuid4().hex
+    with engine.begin() as connection:
+        connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    scoped = create_engine(URL, connect_args={"options": f"-csearch_path={schema}"})
+    try:
+        with scoped.begin() as connection:
+            connection.execute(text("CREATE TABLE experiments (id integer PRIMARY KEY, name varchar NOT NULL)"))
+            migration_path = Path(__file__).parents[1] / "alembic/versions/20261202_0032_experiment_provenance_identity.py"
+            spec = importlib.util.spec_from_file_location("geo_experiment_provenance_migration", migration_path)
+            migration = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(migration)
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.upgrade()
+                migration.upgrade()
+            columns = {row["name"] for row in inspect(connection).get_columns("experiments")}
+            assert {"experiment_uid", "deployment_environment", "database_identity", "query_set_sha256",
+                    "evaluator_version", "provenance_captured_at"} <= columns
+            assert set(inspect(connection).get_table_names()) == {"experiments"}
+            assert any(item["name"] == "uq_experiments_experiment_uid" and item["unique"]
+                       for item in inspect(connection).get_indexes("experiments"))
+    finally:
+        scoped.dispose()
+        with engine.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        engine.dispose()

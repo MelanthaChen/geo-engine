@@ -2,12 +2,14 @@ import json
 import logging
 import statistics
 import hashlib
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.core.llm_provider import normalize_llm_provider
+from app.core.config import settings
 from app.ge.geo_rewriter import STRATEGY_LABELS
 from app.ge.search_provider import RetrievedDocument
 from app.models.experiment import (
@@ -68,6 +70,14 @@ class ExperimentRepository:
             name=name,
             description=description,
             status="queued",
+            experiment_uid=str(uuid.uuid4()),
+            deployment_environment=settings.GEO_ENGINE_DEPLOYMENT_ENVIRONMENT or settings.APP_ENV,
+            database_identity=settings.GEO_ENGINE_DATABASE_ID,
+            query_set_sha256=hashlib.sha256(json.dumps(
+                [str(item.get("query") or "").strip() if isinstance(item, dict) else str(item).strip()
+                 for item in benchmark_queries], ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")).hexdigest(),
+            evaluator_version="princeton_geo_citation/1.0",
             provider=normalize_llm_provider(provider),
             llm_model=llm_model,
             dataset_name=dataset_name,
@@ -674,6 +684,7 @@ class ExperimentRepository:
         experiment.completed_queries = experiment.total_queries
         experiment.estimated_remaining_time = "0 min"
         experiment.completed_at = datetime.now(timezone.utc)
+        experiment.provenance_captured_at = experiment.completed_at
         experiment.run_count = len(experiment.runs)
 
         if results:
@@ -873,6 +884,11 @@ class ExperimentRepository:
 
         return {
             "id": experiment.id,
+            "experimentUid": experiment.experiment_uid,
+            "deploymentEnvironment": experiment.deployment_environment,
+            "databaseIdentity": experiment.database_identity,
+            "querySetSha256": experiment.query_set_sha256,
+            "evaluatorVersion": experiment.evaluator_version,
             "name": experiment.name,
             "description": experiment.description,
             "propertyId": experiment.property_id,

@@ -1,8 +1,6 @@
 from typing import Literal
-import hmac
-import os
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -14,19 +12,23 @@ from app.training_data.models import (CollectionJob as Job, CollectionQuestion a
     CollectionResult as Result, CollectionRecord as Record, CollectionVersion as Version, now)
 from app.training_data.queries import CollectionConfig
 from app.training_data.worker import drain_queue
+from app.training_data.session_auth import COOKIE, SESSION_TTL_SECONDS, mint_session, require_session
 
-def require_training_auth(
-    authorization: str | None = Header(default=None),
-    handoff_token: str | None = Header(default=None, alias="X-GEO-Engine-Handoff-Token"),
-):
-    expected = os.environ.get("GEO_ENGINE_HANDOFF_TOKEN", "")
-    supplied = authorization or handoff_token or ""
-    if supplied.lower().startswith("bearer "):
-        supplied = supplied[7:].strip()
-    if not expected or not hmac.compare_digest(supplied, expected):
-        raise HTTPException(401, "authenticated GEO research token required")
+def session_guard(identity=Depends(require_session)):
+    return identity
 
-router = APIRouter(prefix="/api/v1/training-data", tags=["GEO Training Data"], dependencies=[Depends(require_training_auth)])
+
+router = APIRouter(prefix="/api/v1/training-data", tags=["GEO Training Data"], dependencies=[Depends(session_guard)])
+session_router = APIRouter(prefix="/api/v1/training-data", tags=["GEO Training Data"])
+
+
+@session_router.get("/session")
+def session_status(request: Request, response: Response):
+    """Exchange a fresh, trusted proxy assertion for an HttpOnly browser session."""
+    token, identity = mint_session(request)
+    response.set_cookie(COOKIE, token, max_age=SESSION_TTL_SECONDS, httponly=True,
+        secure=True, samesite="none", path="/api/v1/training-data")
+    return identity
 
 
 def require_job(db, job_id):

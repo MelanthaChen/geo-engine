@@ -236,7 +236,7 @@ def client_for(db):
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_db] = lambda: db
-    app.dependency_overrides[__import__("app.training_data.router", fromlist=["require_training_auth"]).require_training_auth] = lambda: None
+    app.dependency_overrides[__import__("app.training_data.router", fromlist=["session_guard"]).session_guard] = lambda: {"sub": "test"}
     return TestClient(app)
 
 
@@ -319,18 +319,13 @@ def test_api_live_gate_terms_idempotence_and_pause_resume(db):
         assert drain.call_count == 3
 
 
-def test_collection_routes_require_configured_bearer_token(monkeypatch):
-    from fastapi import Depends
-    import app.training_data.router as router_module
+def test_collection_routes_use_session_dependency_not_browser_bearer():
+    from app.training_data.router import session_guard
     app = FastAPI()
-    app.add_api_route("/protected", lambda: {"ok": True}, dependencies=[Depends(router_module.require_training_auth)])
+    app.include_router(router)
     client = TestClient(app)
-    monkeypatch.setenv("GEO_ENGINE_HANDOFF_TOKEN", "test-session-secret")
-    assert client.get("/protected").status_code == 401
-    assert client.get("/protected", headers={"Authorization": "Bearer wrong"}).status_code == 401
-    assert client.get("/protected", headers={"Authorization": "Bearer test-session-secret"}).json() == {"ok": True}
-    monkeypatch.delenv("GEO_ENGINE_HANDOFF_TOKEN")
-    assert client.get("/protected", headers={"Authorization": "Bearer test-session-secret"}).status_code == 401
+    assert client.get("/api/v1/training-data/overview").status_code == 401
+    assert client.get("/api/v1/training-data/overview", headers={"Authorization": "Bearer secret"}).status_code == 401
 
 
 def test_worker_disabled_never_opens_database():

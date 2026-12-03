@@ -26,6 +26,8 @@ def run_config_import(**environment):
 def production_environment(**overrides):
     values = {
         "APP_ENV": "production",
+        "GEO_ENGINE_DEPLOYMENT_ENVIRONMENT": "production",
+        "GEO_ENGINE_DATABASE_ID": "geo-engine-prod-test",
         "OPENAI_API_KEY": "test-key",
         "DATABASE_URL": "postgresql://user:password@database.internal/geo_engine",
         "DEMO_TARGET_URL": "https://resume.example.com/guide",

@@ -20,16 +20,42 @@ export type Question = { id: number; text: string; status: string; error: string
 export type Version = { id: string; created_at: string; manifest: { record_count: number; quality: Record<string, unknown>; schema: Record<string, unknown> } };
 export type Paginated<T> = { items: T[]; total: number };
 const root = "/api/v1/training-data";
+let csrfToken = "";
+let sessionRequest: Promise<void> | null = null;
+async function ensureSession(force = false) {
+  if (force) csrfToken = "";
+  if (csrfToken) return;
+  if (!sessionRequest) sessionRequest = apiClient.get<{csrf_token: string}>(`${root}/session`, {withCredentials: true})
+    .then(response => { csrfToken = response.data.csrf_token; })
+    .finally(() => { sessionRequest = null; });
+  await sessionRequest;
+}
+async function call<T>(method: "get" | "post", url: string, data?: unknown, config?: object) {
+  await ensureSession();
+  const headers = method === "post" ? {"X-CSRF-Token": csrfToken} : undefined;
+  try {
+    return method === "get"
+      ? await apiClient.get<T>(url, {...config, withCredentials: true})
+      : await apiClient.post<T>(url, data, {...config, headers, withCredentials: true});
+  } catch (error) {
+    if ((error as {response?: {status?: number}}).response?.status !== 401) throw error;
+    await ensureSession(true);
+    const retryHeaders = method === "post" ? {"X-CSRF-Token": csrfToken} : undefined;
+    return method === "get"
+      ? apiClient.get<T>(url, {...config, withCredentials: true})
+      : apiClient.post<T>(url, data, {...config, headers: retryHeaders, withCredentials: true});
+  }
+}
 export const trainingData = {
-  overview: () => apiClient.get<Overview>(`${root}/overview`).then(r => r.data),
-  preview: (config: CollectionConfig) => apiClient.post<Preview>(`${root}/preview`, config).then(r => r.data),
-  create: (config: CollectionConfig) => apiClient.post<Job>(`${root}/jobs`, config).then(r => r.data),
-  jobs: (offset = 0) => apiClient.get<Paginated<Job>>(`${root}/jobs`, {params: {offset, limit: 10}}).then(r => r.data),
-  action: (id: string, action: "pause" | "resume") => apiClient.post<Job>(`${root}/jobs/${id}/${action}`).then(r => r.data),
-  records: (id: string, q: string, offset: number) => apiClient.get<Paginated<RecordSummary>>(`${root}/records`, {params: {job_id: id, q, offset, limit: 25}}).then(r => r.data),
-  questions: (id: string, q: string, status: string, offset: number) => apiClient.get<Paginated<Question>>(`${root}/questions`, {params: {job_id: id, q, status: status || undefined, offset, limit: 25}}).then(r => r.data),
-  record: (id: number) => apiClient.get<Record<string, unknown>>(`${root}/records/${id}`).then(r => r.data),
-  versions: (id: string, offset = 0) => apiClient.get<Paginated<Version>>(`${root}/versions`, {params: {job_id: id, offset, limit: 25}}).then(r => r.data),
-  seal: (id: string) => apiClient.post(`${root}/jobs/${id}/versions/seal`).then(r => r.data),
+  overview: async () => (await call<Overview>("get", `${root}/overview`)).data,
+  preview: async (config: CollectionConfig) => (await call<Preview>("post", `${root}/preview`, config)).data,
+  create: async (config: CollectionConfig) => (await call<Job>("post", `${root}/jobs`, config)).data,
+  jobs: async (offset = 0) => (await call<Paginated<Job>>("get", `${root}/jobs`, undefined, {params: {offset, limit: 10}})).data,
+  action: async (id: string, action: "pause" | "resume") => (await call<Job>("post", `${root}/jobs/${id}/${action}`)).data,
+  records: async (id: string, q: string, offset: number) => (await call<Paginated<RecordSummary>>("get", `${root}/records`, undefined, {params: {job_id: id, q, offset, limit: 25}})).data,
+  questions: async (id: string, q: string, status: string, offset: number) => (await call<Paginated<Question>>("get", `${root}/questions`, undefined, {params: {job_id: id, q, status: status || undefined, offset, limit: 25}})).data,
+  record: async (id: number) => (await call<Record<string, unknown>>("get", `${root}/records/${id}`)).data,
+  versions: async (id: string, offset = 0) => (await call<Paginated<Version>>("get", `${root}/versions`, undefined, {params: {job_id: id, offset, limit: 25}})).data,
+  seal: async (id: string) => (await call("post", `${root}/jobs/${id}/versions/seal`)).data,
   exportUrl: (id: string, format: "jsonl" | "csv" | "manifest") => `${API_BASE_URL}${root}/versions/${encodeURIComponent(id)}/export?format=${format}`,
 };

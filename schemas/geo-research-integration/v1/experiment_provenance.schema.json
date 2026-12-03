@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GEO Engine experiment provenance v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "experiment_identity", "provider", "model", "generation_settings", "query_set", "evaluator", "captured_at", "source_artifact_hashes", "runs"],
+  "properties": {
+    "contract": {"const": "geo-engine-experiment-provenance/v1"},
+    "experiment_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_system", "deployment_environment", "database_identity", "experiment_id", "experiment_uid"],
+      "properties": {
+        "source_system": {"const": "geo-engine"},
+        "deployment_environment": {"type": "string", "minLength": 1},
+        "database_identity": {"type": "string", "minLength": 1},
+        "experiment_id": {"type": "integer", "minimum": 1},
+        "experiment_uid": {"type": "string", "format": "uuid", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"}
+      }
+    },
+    "provider": {"type": "string", "minLength": 1},
+    "model": {"type": "string", "minLength": 1},
+    "generation_settings": {"type": "object"},
+    "query_set": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "queries"],
+      "properties": {
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "queries": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "evaluator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {"name": {"type": "string"}, "version": {"type": "string"}}
+    },
+    "captured_at": {"type": "string", "format": "date-time"},
+    "source_artifact_hashes": {"type": "object"},
+    "runs": {"type": "array", "minItems": 1, "items": {"type": "object"}}
+  }
+}

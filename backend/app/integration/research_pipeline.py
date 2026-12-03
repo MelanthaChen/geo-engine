@@ -252,17 +252,31 @@ def run_owner_research_pipeline(
         "response": item.get("generatedAnswer"),
         "metrics": item.get("metrics") or {},
     } for item in details]
+    experiment_provenance = None
+    if experiment.experiment_uid and experiment.deployment_environment and experiment.database_identity:
+        from app.integration.experiment_provenance import build_experiment_provenance
+        experiment_provenance = build_experiment_provenance(experiment)
+        actual_results = [{key: run[key] for key in (
+            "run_id", "query", "strategy", "provider", "model", "evaluator", "metrics",
+            "prompt_sha256", "response_sha256", "captured_at", "token_cost",
+        )} for run in experiment_provenance["runs"]]
     baseline_results = {
         "provider": str(experiment.provider),
         "model": experiment.llm_model,
         "model_calls": model_calls,
-        "response_archive": f"experiment:{experiment.id}",
+        "response_archive": (
+            "experiment:" + "/".join(str(experiment_provenance["experiment_identity"][key])
+                for key in ("deployment_environment", "database_identity", "experiment_uid"))
+            if experiment_provenance else f"experiment:{experiment.id}"
+        ),
+        "response_archive_sha256": (experiment_provenance or {}).get("source_artifact_hashes", {}).get("response_archive_sha256"),
         "results": actual_results,
         "interpretation": "Persisted model-generated answers and GEO Engine evaluations for the original and audit-grounded strategy. These are not third-party AI search rankings.",
     }
     question_sets = adapter.create_question_sets(profile=imported, website_text=[target["content"]])
     ranked = adapter.rank_strategies(audit, imported)
-    baseline = adapter.record_baseline(profile=imported, experiment_id=experiment.id, results=baseline_results)
+    baseline = adapter.record_baseline(profile=imported, experiment_id=experiment.id, results=baseline_results,
+                                       experiment_provenance=experiment_provenance)
     serialized_pages = [page for page in audit.pages if page.url]
     audit_reference = {
         "contract_version": "geo-research-integration/v1",
@@ -298,6 +312,7 @@ def run_owner_research_pipeline(
     }
     research_details = {
         "experiment_id": experiment.id,
+        "experiment_provenance": experiment_provenance,
         "audit_id": audit.id,
         "opportunity_id": opportunity.id,
         "site": imported["official_domain"],
@@ -321,6 +336,11 @@ def run_owner_research_pipeline(
         ],
         "experiment_summary": {
             "experiment_id": experiment.id,
+            "experiment_uid": experiment.experiment_uid,
+            "deployment_environment": experiment.deployment_environment,
+            "database_identity": experiment.database_identity,
+            "query_set_sha256": experiment.query_set_sha256,
+            "evaluator_version": experiment.evaluator_version,
             "status": experiment.status,
             "provider": experiment.provider,
             "model": experiment.llm_model,

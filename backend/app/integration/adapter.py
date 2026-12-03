@@ -217,7 +217,7 @@ class GeoResearchIntegrationAdapter:
             self.store.append("query_universe_reference", record)
         return record
 
-    def record_baseline(self, *, profile: dict[str, Any], experiment_id: int | str, results: dict[str, Any]) -> dict[str, Any]:
+    def record_baseline(self, *, profile: dict[str, Any], experiment_id: int | str, results: dict[str, Any], experiment_provenance: dict[str, Any] | None = None) -> dict[str, Any]:
         """Persist a baseline reference; provider results are supplied by the caller."""
         record = {
             "contract_version": "geo-research-integration/v1",
@@ -231,6 +231,13 @@ class GeoResearchIntegrationAdapter:
             "status": "COMPLETED",
             "results_present": bool(results),
             "results": results,
+            "experiment_identity": (experiment_provenance or {}).get("experiment_identity"),
+            "query_set_sha256": (experiment_provenance or {}).get("query_set", {}).get("sha256"),
+            "experiment_provenance": experiment_provenance,
+            "experiment_provenance_sha256": (
+                sha256_json(experiment_provenance).removeprefix("sha256:")
+                if experiment_provenance else None
+            ),
             "created_at": utc_now(),
             "provenance": {"source_system": "geo-engine", "provider": results.get("provider", "CONTROLLED_FIXTURE")},
         }
