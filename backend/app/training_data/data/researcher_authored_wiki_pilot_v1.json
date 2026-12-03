@@ -1,0 +1,28 @@
+{
+  "seed_set_id": "researcher-authored-wiki-pilot-v1",
+  "authored_for": "A controlled-corpus retrieval and citation-pipeline pilot over reusable Wikimedia text; not a commercial search-engine visibility study.",
+  "authorship": "Researcher-authored for this GEO research pilot; no GEO-Bench or other third-party query dataset used.",
+  "license_note": "Internal pilot query text; no separate redistribution license is asserted for the seed wording.",
+  "items": [
+    {"query": "How do urban trees reduce summer heat in cities?", "category": "urban ecology", "intent": "informational"},
+    {"query": "What is the difference between photovoltaic panels and solar thermal collectors?", "category": "renewable energy", "intent": "comparison"},
+    {"query": "How do coral reefs support marine biodiversity?", "category": "marine ecology", "intent": "informational"},
+    {"query": "What factors influence the efficiency of residential heat pumps?", "category": "energy systems", "intent": "informational"},
+    {"query": "How do wetlands reduce flood risk?", "category": "ecosystems", "intent": "informational"},
+    {"query": "How can public transit affect urban air pollution?", "category": "transportation", "intent": "informational"},
+    {"query": "What causes ocean acidification?", "category": "ocean science", "intent": "informational"},
+    {"query": "How do batteries store electricity from renewable sources?", "category": "energy storage", "intent": "informational"},
+    {"query": "What are the main stages of drinking water treatment?", "category": "water infrastructure", "intent": "informational"},
+    {"query": "How does composting change organic waste?", "category": "waste management", "intent": "informational"},
+    {"query": "Which building design features improve energy efficiency?", "category": "building science", "intent": "informational"},
+    {"query": "How do pollinators contribute to food production?", "category": "ecology", "intent": "informational"},
+    {"query": "How do tidal and wave energy systems generate electricity?", "category": "renewable energy", "intent": "comparison"},
+    {"query": "What methods are used to monitor outdoor air quality?", "category": "environmental monitoring", "intent": "informational"},
+    {"query": "How does soil carbon storage work in agriculture?", "category": "agriculture", "intent": "informational"},
+    {"query": "What are the ecological benefits and tradeoffs of offshore wind power?", "category": "renewable energy", "intent": "comparison"},
+    {"query": "How do cities manage stormwater with green infrastructure?", "category": "urban infrastructure", "intent": "informational"},
+    {"query": "What role do mangroves play in coastal protection?", "category": "coastal ecology", "intent": "informational"},
+    {"query": "How does geothermal power generation work?", "category": "renewable energy", "intent": "informational"},
+    {"query": "How can wildlife corridors connect fragmented habitats?", "category": "conservation", "intent": "informational"}
+  ]
+}

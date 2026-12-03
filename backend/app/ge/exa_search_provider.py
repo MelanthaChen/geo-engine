@@ -37,7 +37,7 @@ class ExaSearchProvider:
         self.result_count = result_count or settings.EXA_SEARCH_RESULT_COUNT
         self.timeout_seconds = timeout_seconds
 
-    def search(self, query: str, top_k: int = 5) -> list[RetrievedDocument]:
+    def search(self, query: str, top_k: int = 5, *, hydrate: bool = True, language: str = "en") -> list[RetrievedDocument]:
         if not self.api_key:
             raise ExaRetrievalError("Exa Search API is not configured.")
 
@@ -50,7 +50,7 @@ class ExaSearchProvider:
                 },
                 json={
                     "query": query,
-                    "numResults": self.result_count,
+                    "numResults": self.result_count if hydrate else min(top_k, self.result_count),
                     "type": "auto",
                 },
                 timeout=self.timeout_seconds,
@@ -107,16 +107,19 @@ class ExaSearchProvider:
 
         retrieved_at = datetime.now(timezone.utc)
         documents = []
-        for row in rows[: self.result_count]:
-            page = extract_page(
-                fetch_page(row["url"], timeout_seconds=self.timeout_seconds)
-            )
-            plain_text = (
-                page.body_text
-                if page.status_code and 200 <= page.status_code < 300
-                else ""
-            )
-            if not plain_text:
+        for row in rows[: (self.result_count if hydrate else min(top_k, self.result_count))]:
+            page = None
+            plain_text = ""
+            if hydrate:
+                page = extract_page(
+                    fetch_page(row["url"], timeout_seconds=self.timeout_seconds)
+                )
+                plain_text = (
+                    page.body_text
+                    if page.status_code and 200 <= page.status_code < 300
+                    else ""
+                )
+            if hydrate and not plain_text:
                 logger.warning(
                     "[EXA RETRIEVAL] Page content unavailable rank=%s url=%s",
                     row["rank"],
@@ -132,7 +135,7 @@ class ExaSearchProvider:
                     retrieval_provider=self.provider_id,
                     retrieved_at=retrieved_at,
                     content_sha256=(
-                        page.content_sha256
+                        (page.content_sha256 if page else None)
                         or (
                             hashlib.sha256(plain_text.encode("utf-8")).hexdigest()
                             if plain_text else None

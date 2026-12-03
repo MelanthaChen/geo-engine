@@ -43,3 +43,5 @@ from app.models.benchmark import (
     BenchmarkExecution,
     BenchmarkResult,
 )
+
+from app.training_data.models import (CollectionJob, CollectionQuestion, CollectionResult, CollectionSnapshot, CollectionRecord, CollectionVersion, CollectionAnswer, CollectionCandidateLabel, CollectionCitation, CollectionReviewEvent)

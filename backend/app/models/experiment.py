@@ -7,6 +7,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    Index,
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -35,6 +36,16 @@ class Experiment(Base):
     )
 
     name = Column(String, nullable=False)
+
+    # Portable, database-scoped identity; legacy rows remain NULL.
+    experiment_uid = Column(String(36), nullable=True)
+    deployment_environment = Column(String(80), nullable=True)
+    database_identity = Column(String(160), nullable=True)
+    query_set_sha256 = Column(String(64), nullable=True)
+    evaluator_version = Column(String(80), nullable=True)
+    provenance_captured_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (Index("uq_experiments_experiment_uid", "experiment_uid", unique=True),)
 
     description = Column(Text, nullable=True)
 

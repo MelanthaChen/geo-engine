@@ -1,0 +1,75 @@
+{
+  "dataset_version": "e090f3dc-d34d-4f3f-abc7-e7a090912b1f",
+  "observed_patterns_by_rank": {
+    "2": {
+      "records": 3,
+      "extracted": 3,
+      "with_faq": 3,
+      "with_schema": 3,
+      "with_named_author": 3,
+      "with_reference_links": 3,
+      "mean_query_token_coverage": 0.7023809523809524
+    }
+  },
+  "pattern_interpretation": "Query-result weighted descriptive counts, not causal rank explanations. Repeated URLs can contribute multiple observations.",
+  "schema": {
+    "schema_version": "geo-observations-v1",
+    "fields": {
+      "source_mode": "observational_web or fixture",
+      "record_id": "integer",
+      "dataset_id": "collection UUID",
+      "query": "text and generation metadata",
+      "retrieval": "original provider result: rank, URL, title, snippet, timestamp, parameters",
+      "snapshot": "immutable raw HTML, extracted content, source policy and hashes; may be unavailable",
+      "analysis": "observed feature proxies; unreviewed label with null confidence",
+      "processed_at": "UTC timestamp",
+      "record_sha256": "SHA256 of canonical record excluding this field"
+    },
+    "csv": "Nested values are JSON strings. Spreadsheet formula prefixes are escaped with an apostrophe.",
+    "manifest_hash_policy": "manifest_sha256 is SHA-256 of canonical manifest JSON with its own field omitted.",
+    "label_policy": "Search ranks are observations, not AI citations, causal effects or ground-truth GEO labels."
+  },
+  "config": {
+    "topic": "solar panels",
+    "query_count": 3,
+    "language": "en",
+    "categories": [],
+    "intents": [
+      "informational",
+      "comparison",
+      "commercial",
+      "how_to",
+      "troubleshooting"
+    ],
+    "seed_questions": [],
+    "provider": "exa",
+    "top_k": 5,
+    "max_search_calls": 3,
+    "delay_seconds": 2,
+    "allowed_domains": [],
+    "blocked_domains": [],
+    "source_terms_reviewed": false
+  },
+  "generation_policy": "geo-questions-v1",
+  "record_count": 3,
+  "records_sha256": "cad0e41ffdd8b2f3474c62b942cdd4117fbfe8614e8cb8ea75c489c6e3479cca",
+  "order": "record_id ascending",
+  "quality": {
+    "extracted": 3,
+    "unavailable_or_empty": 0,
+    "unreviewed_labels": 3,
+    "supervised_ground_truth_labels": 0,
+    "searches": {
+      "collected": 3
+    }
+  },
+  "provenance": {
+    "dataset_id": "ddea6ca0-a33f-4afa-a7bf-9cf56160f2e3",
+    "collection_created_at": "2026-12-01T19:26:29.685447Z",
+    "source_mode": "fixture",
+    "experiment_ids": [],
+    "calls_dispatched": 3
+  },
+  "deduplication": "Questions normalized within job; normalized URLs captured once per job. Split datasets by URL/content hash to avoid leakage.",
+  "manifest_sha256": "aabb6564714d94da461e84126a74cdfcedcc2426454def09aed6ce2eb8e33a3a"
+}

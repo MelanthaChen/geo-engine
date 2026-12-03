@@ -30,7 +30,7 @@ class GoogleSearchProvider:
         self.cleaner = cleaner or DocumentCleaner()
         self.require_api_credentials = require_api_credentials
 
-    def search(self, query: str, top_k: int = 5) -> list[RetrievedDocument]:
+    def search(self, query: str, top_k: int = 5, *, hydrate: bool = True, language: str | None = None) -> list[RetrievedDocument]:
         logger.info(
             "[GOOGLE RETRIEVAL] Search requested query=%r top_k=%s",
             query,
@@ -39,9 +39,9 @@ class GoogleSearchProvider:
 
         if settings.GOOGLE_SEARCH_API_KEY and settings.GOOGLE_SEARCH_ENGINE_ID:
             logger.info("[GOOGLE RETRIEVAL] Backend=Google Custom Search API")
-            return self._search_custom_api(query=query, top_k=top_k)
+            return self._search_custom_api(query=query, top_k=top_k, hydrate=hydrate, language=language)
 
-        if self.require_api_credentials:
+        if self.require_api_credentials or not hydrate:
             raise GoogleRetrievalError(
                 "Google Custom Search is not configured. Set both "
                 "GOOGLE_SEARCH_API_KEY and GOOGLE_SEARCH_ENGINE_ID. "
@@ -61,6 +61,8 @@ class GoogleSearchProvider:
         self,
         query: str,
         top_k: int,
+        hydrate: bool = True,
+        language: str | None = None,
     ) -> list[RetrievedDocument]:
         try:
             response = requests.get(
@@ -70,6 +72,7 @@ class GoogleSearchProvider:
                     "cx": settings.GOOGLE_SEARCH_ENGINE_ID,
                     "q": query,
                     "num": min(top_k, 10),
+                    **({"lr": f"lang_{language}"} if language else {}),
                 },
                 timeout=15,
             )
@@ -125,11 +128,12 @@ class GoogleSearchProvider:
 
         rows = [
             {
+                "rank": rank,
                 "title": item.get("title") or item.get("link") or "",
                 "url": item.get("link") or "",
                 "snippet": item.get("snippet") or "",
             }
-            for item in items[:top_k]
+            for rank, item in enumerate(items[:top_k], start=1)
         ]
         self._log_parsed_urls(rows)
 
@@ -140,6 +144,12 @@ class GoogleSearchProvider:
                 "and whether the Custom Search Engine can search the web."
             )
 
+        if not hydrate:
+            return [RetrievedDocument(
+                rank=row["rank"], title=row["title"], url=row["url"],
+                plain_text="", snippet=row["snippet"], retrieval_provider=self.provider_id,
+                retrieved_at=datetime.now(timezone.utc),
+            ) for row in rows if row["url"]]
         return self._hydrate_results(
             rows,
             top_k=top_k,

@@ -3,6 +3,12 @@ __pycache__/
 *.pyc
 .env
 .env.local
+.env.*
+!.env.local.example
+*.pem
+*.key
+credentials/
+secrets/
 .local/
 venv/
 
@@ -32,6 +38,11 @@ external/MediaCrawler/
 
 # Database
 *.sqlite3
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+backend/tmp_reddit_profile/
 
 # Official benchmark cache
 backend/experiment_dataset/

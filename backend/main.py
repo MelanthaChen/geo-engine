@@ -49,6 +49,9 @@ from app.api.v1.provider_routes import (
 )
 from app.predictor.router import router as predictor_router
 from app.teacher_pipeline.router import router as teacher_pipeline_router
+from app.api.v1.integration_routes import router as integration_router
+from app.training_data.router import router as training_data_router, session_router as training_session_router
+from app.training_data.worker import collection_lifespan
 
 Base.metadata.create_all(bind=engine)
 
@@ -56,6 +59,7 @@ with SessionLocal() as db:
     seed_default_property(db)
 
 app = FastAPI(
+    lifespan=collection_lifespan,
     title="GEO Engine API",
     version="1.0.0"
 )
@@ -135,3 +139,7 @@ app.include_router(benchmark_router)
 app.include_router(provider_router)
 app.include_router(predictor_router)
 app.include_router(teacher_pipeline_router)
+app.include_router(integration_router)
+
+app.include_router(training_data_router)
+app.include_router(training_session_router)

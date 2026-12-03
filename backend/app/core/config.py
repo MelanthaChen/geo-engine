@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     DEMO_TARGET_URL: str | None = None
     FRONTEND_ORIGINS: str | None = None
     GITHUB_TOKEN: str | None = None
+    GEO_TRAINING_COLLECTION_ENABLED: bool = False
+    GEO_TRAINING_ANSWER_GENERATION_ENABLED: bool = False
+    OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    GEO_TRAINING_ANSWER_MODEL: str = "qwen3:4b"
+    GEO_ENGINE_DEPLOYMENT_ENVIRONMENT: str | None = None
+    GEO_ENGINE_DATABASE_ID: str | None = None
     SEARCH_PROVIDER: str = "exa"
     EXA_API_KEY: str | None = None
     EXA_SEARCH_RESULT_COUNT: int = 10
@@ -88,6 +94,11 @@ class Settings(BaseSettings):
             "::1",
         }:
             raise ValueError("Production DATABASE_URL must not use localhost")
+
+        if environment == "production" and not self.GEO_ENGINE_DEPLOYMENT_ENVIRONMENT:
+            raise ValueError("GEO_ENGINE_DEPLOYMENT_ENVIRONMENT is required in production")
+        if environment == "production" and not self.GEO_ENGINE_DATABASE_ID:
+            raise ValueError("GEO_ENGINE_DATABASE_ID is required in production")
 
         if not self.DEMO_TARGET_URL:
             if environment == "production":
