@@ -1,11 +1,9 @@
 """Durable service-to-service jobs composing the existing GEO research pipeline."""
 from __future__ import annotations
-import hashlib,json,os,logging
+import hashlib,json,os
 from datetime import datetime,timezone,timedelta
 from urllib.parse import urlparse
 from sqlalchemy import MetaData,Table,Column,String,Text,Integer,select,text
-
-logger = logging.getLogger(__name__)
 
 metadata=MetaData()
 job_table=Table('outreach_research_jobs',metadata,
@@ -289,7 +287,6 @@ def advance(db,key):
             db.rollback();update(db,key,status='BLOCKED_CONFIGURATION',error=str(exc)[:400])
         except Exception as exc:
             db.rollback()
-            logger.exception("Outreach GEO research execution failed for durable job %s", key)
             # Preserve a concise deterministic validation reason for recovery.
             # Do not persist arbitrary provider exception bodies or response data.
             detail = str(exc)[:240] if isinstance(exc, ValueError) else 'details withheld'

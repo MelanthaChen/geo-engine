@@ -592,7 +592,11 @@ class GeoRewriter:
                 raise RewriteOutputError("Every rewrite operation must be an object")
             if set(operation) != {"anchor", "replacement"}:
                 GeoRewriter._record_provider_validation("invalid_schema")
-                raise RewriteOutputError("Rewrite operation has unsupported fields")
+                # Treat an unexpected operation key as a malformed response so
+                # rewrite_artifact can make its one bounded corrective request.
+                # The repaired plan still has to pass this exact schema and the
+                # exact-anchor, completeness, and grounding checks below.
+                return None
             if not isinstance(operation.get("anchor"), str) or not operation["anchor"]:
                 GeoRewriter._record_provider_validation("invalid_schema")
                 raise RewriteOutputError("Every rewrite operation requires a non-empty anchor")
