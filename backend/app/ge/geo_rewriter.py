@@ -493,12 +493,7 @@ class GeoRewriter:
             repair_prompt = (
                 f"{operation_prompt}\n\n"
                 "Your previous response did not follow the structured operation contract. "
-                "Return only valid JSON in this exact shape: "
-                '{"version":"rewrite-plan-v1","operations":[{"anchor":"EXACT SOURCE TEXT",'
-                '"replacement":"COMPLETE REPLACEMENT TEXT"}]}. '
-                "Every operation object must contain the string fields anchor and replacement. "
-                "Never use replacement text, source text, or any other text as a JSON key. "
-                "Do not include extra top-level keys, prose, markdown, or placeholders."
+                "Return valid JSON containing executable exact-anchor replacement operations."
             )
             plan = self._parse_operation_plan(
                 self._generate_with_official_retry(repair_prompt, model=model)
