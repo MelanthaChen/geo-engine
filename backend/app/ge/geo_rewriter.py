@@ -381,7 +381,11 @@ def _fronted_question_concepts(question: str) -> set[str]:
 
 def protected_facts(value: str) -> set[str]:
     without_list_numbers = re.sub(r"(?m)^\s*\d+[.)]\s+", "", value)
-    facts = set(re.findall(r"[$€£¥]?\d[\d,.]*%?", without_list_numbers))
+    # Keep commas and periods only when they separate digits. A trailing
+    # sentence comma (for example, "Since 1920,") is punctuation, not part of
+    # the protected numeric fact; otherwise the same year in a rewrite falsely
+    # appears to be new.
+    facts = set(re.findall(r"[$€£¥]?\d(?:[,.]?\d)*%?", without_list_numbers))
     facts.update(re.findall(r"https?://\S+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", value))
     facts.update(re.findall(r"\[\d+\]", value))
     facts.update(re.findall(
