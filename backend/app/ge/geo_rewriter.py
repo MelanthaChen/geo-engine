@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import time
@@ -6,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.ge.llm_runner import LLMRunner
+
+logger = logging.getLogger(__name__)
 
 
 STRATEGY_LABELS = {
@@ -564,11 +567,13 @@ class GeoRewriter:
             candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE)
             candidate = re.sub(r"\s*```$", "", candidate)
         if not candidate.startswith("{"):
+            logger.warning("GEO rewrite plan response was not a JSON object (length=%d)", len(candidate))
             GeoRewriter._record_provider_validation("invalid_json")
             return None
         try:
             plan = json.loads(candidate)
         except (json.JSONDecodeError, TypeError):
+            logger.warning("GEO rewrite plan response contained invalid JSON (length=%d)", len(candidate))
             GeoRewriter._record_provider_validation("invalid_json")
             # One bounded corrective model request is made by rewrite_artifact.
             # No partial JSON is executed or silently salvaged.
@@ -586,11 +591,16 @@ class GeoRewriter:
         if not operations or len(operations) > 20:
             GeoRewriter._record_provider_validation("invalid_schema")
             raise RewriteOutputError("Rewrite operation plan must contain 1 to 20 operations")
-        for operation in operations:
+        for operation_index, operation in enumerate(operations, start=1):
             if not isinstance(operation, dict):
                 GeoRewriter._record_provider_validation("invalid_schema")
                 raise RewriteOutputError("Every rewrite operation must be an object")
             if not {"anchor", "replacement"}.issubset(operation):
+                logger.warning(
+                    "GEO rewrite operation schema is missing executable keys (index=%d, keys=%s)",
+                    operation_index,
+                    sorted(str(key) for key in operation.keys()),
+                )
                 GeoRewriter._record_provider_validation("invalid_schema")
                 # Missing executable fields still require the bounded repair.
                 return None
