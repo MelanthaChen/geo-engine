@@ -237,7 +237,22 @@ def advance(db,key):
             enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
             profile=json.loads(row['profile'])
             if not authorized_single_job(key,profile,enabled,allowed_key):
-                update(db,key,status='BLOCKED_CONFIGURATION',error='Single-job GEO execution is disabled or the exact job allowlist does not match');return get_job(db,key)
+                consent=profile.get('consent') or {}
+                if not enabled:
+                    reason='GEO research execution is disabled'
+                elif allowed_key != key:
+                    reason='Exact GEO research job is outside the configured allowlist'
+                elif not invitation_form_identity_match(profile,consent):
+                    reason='Audited invitation/form identity evidence does not match the submitted business email and website'
+                elif (consent.get('status')!='VERIFIED'
+                      or consent.get('research_interest') not in {'YES','NOT_ASKED'}
+                      or consent.get('research_authorization')!='YES'
+                      or consent.get('scope_website')!=str((profile.get('identity') or {}).get('website') or '').rstrip('/')
+                      or not consent.get('submission_id')):
+                    reason='Explicit consent or exact invitation website scope is incomplete'
+                else:
+                    reason='GEO job identity or consent authorization checks did not pass'
+                update(db,key,status='BLOCKED_CONFIGURATION',error=reason);return get_job(db,key)
             store=DurableStore(db)
             update(db,key,status='RUNNING',error=None)
             site_lock=int.from_bytes(hashlib.sha256(profile['identity']['website'].encode()).digest()[:8],'big',signed=True)
