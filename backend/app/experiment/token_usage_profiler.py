@@ -68,7 +68,9 @@ class OutreachProviderBudget:
     """Append-only provider budget ledger scoped to one durable outreach job."""
 
     MAX_CUMULATIVE_COST_USD = Decimal("5.00")
-    MAX_MODEL_CALLS = 5
+    # Keep the per-job monetary limit fixed while allowing one extra bounded
+    # call for an exact-job resume after malformed model output.
+    MAX_MODEL_CALLS = 6
     MAX_INPUT_BYTES_PER_CALL = 48000
     MAX_INPUT_TOKENS_PER_CALL = MAX_INPUT_BYTES_PER_CALL
     MAX_OUTPUT_TOKENS_PER_CALL = 1024
@@ -217,7 +219,7 @@ class OutreachProviderBudget:
         if set(model_settlements) - set(model_reservations):
             raise ProviderBudgetBlocked("Model settlement has no matching reservation")
         if len(model_reservations) > self.MAX_MODEL_CALLS:
-            raise ProviderBudgetBlocked("Provider ledger exceeds the five model-call allowance")
+            raise ProviderBudgetBlocked(f"Provider ledger exceeds the {self.MAX_MODEL_CALLS} model-call allowance")
         for sequence, settlement in model_settlements.items():
             reservation = model_reservations[sequence]
             if settlement.get("model") != reservation.get("model"):
@@ -363,7 +365,7 @@ class OutreachProviderBudget:
         if any(sequence not in existing_settlements for sequence in existing_reservations):
             raise ProviderBudgetBlocked("An earlier model request has an unresolved billable outcome; reconciliation is required")
         if len(existing_reservations) >= self.MAX_MODEL_CALLS:
-            raise ProviderBudgetBlocked("The durable job has exhausted its five model-call allowance")
+            raise ProviderBudgetBlocked(f"The durable job has exhausted its {self.MAX_MODEL_CALLS} model-call allowance")
         if max_output_tokens < 1 or max_output_tokens > self.MAX_OUTPUT_TOKENS_PER_CALL:
             raise ProviderBudgetBlocked("Model output token cap exceeds the one-job budget")
         input_bytes = sum(len(str(message.get("content") or "").encode("utf-8")) for message in messages)
