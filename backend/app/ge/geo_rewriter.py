@@ -590,12 +590,9 @@ class GeoRewriter:
             if not isinstance(operation, dict):
                 GeoRewriter._record_provider_validation("invalid_schema")
                 raise RewriteOutputError("Every rewrite operation must be an object")
-            if set(operation) != {"anchor", "replacement"}:
+            if not {"anchor", "replacement"}.issubset(operation):
                 GeoRewriter._record_provider_validation("invalid_schema")
-                # Treat an unexpected operation key as a malformed response so
-                # rewrite_artifact can make its one bounded corrective request.
-                # The repaired plan still has to pass this exact schema and the
-                # exact-anchor, completeness, and grounding checks below.
+                # Missing executable fields still require the bounded repair.
                 return None
             if not isinstance(operation.get("anchor"), str) or not operation["anchor"]:
                 GeoRewriter._record_provider_validation("invalid_schema")
@@ -603,8 +600,17 @@ class GeoRewriter:
             if not isinstance(operation.get("replacement"), str) or not operation["replacement"]:
                 GeoRewriter._record_provider_validation("invalid_schema")
                 raise RewriteOutputError("Every rewrite operation requires a non-empty replacement")
-        GeoRewriter._record_provider_validation("valid_plan", result=plan)
-        return {"version": "rewrite-plan-v1", "operations": operations}
+        # Model responses may include non-operative annotations such as a
+        # rationale. Strip those fields before execution; only the exact source
+        # anchor and replacement text are executable, and both remain subject
+        # to the normal anchor, completeness, and grounding checks.
+        normalized_operations = [
+            {"anchor": operation["anchor"], "replacement": operation["replacement"]}
+            for operation in operations
+        ]
+        normalized_plan = {"version": "rewrite-plan-v1", "operations": normalized_operations}
+        GeoRewriter._record_provider_validation("valid_plan", result=normalized_plan)
+        return normalized_plan
 
     @staticmethod
     def _record_provider_validation(status: str, *, result=None):
