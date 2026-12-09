@@ -563,37 +563,6 @@ class GeoRewriter:
         )
 
     @staticmethod
-    def _outreach_rewrite_response_format() -> dict:
-        """Constrain GPT-6 outreach edits to executable JSON fields."""
-        return {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "geo_rewrite_plan",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "version": {"type": "string", "enum": ["rewrite-plan-v1"]},
-                        "operations": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "anchor": {"type": "string"},
-                                    "replacement": {"type": "string"},
-                                },
-                                "required": ["anchor", "replacement"],
-                                "additionalProperties": False,
-                            },
-                        },
-                    },
-                    "required": ["version", "operations"],
-                    "additionalProperties": False,
-                },
-            },
-        }
-
-    @staticmethod
     def _parse_operation_plan(raw: str) -> dict | None:
         candidate = raw.strip()
         if candidate.startswith("```"):
@@ -622,28 +591,42 @@ class GeoRewriter:
         if not operations or len(operations) > 20:
             GeoRewriter._record_provider_validation("invalid_schema")
             raise RewriteOutputError("Rewrite operation plan must contain 1 to 20 operations")
+        normalized_operations = []
         for operation in operations:
             if not isinstance(operation, dict):
                 GeoRewriter._record_provider_validation("invalid_schema")
                 raise RewriteOutputError("Every rewrite operation must be an object")
-            if not {"anchor", "replacement"}.issubset(operation):
+            if "anchor" not in operation:
                 GeoRewriter._record_provider_validation("invalid_schema")
-                # Missing executable fields still require the bounded repair.
                 return None
-            if not isinstance(operation.get("anchor"), str) or not operation["anchor"]:
+            anchor = operation.get("anchor")
+            if not isinstance(anchor, str) or not anchor:
                 GeoRewriter._record_provider_validation("invalid_schema")
                 raise RewriteOutputError("Every rewrite operation requires a non-empty anchor")
-            if not isinstance(operation.get("replacement"), str) or not operation["replacement"]:
+            replacement = operation.get("replacement")
+            if replacement is None:
+                # A previous GPT-6 response encoded the complete replacement
+                # text as an object key instead of a `replacement` value. Use
+                # that legacy shape only when it is unambiguous and substantial;
+                # the exact anchor and all downstream document/grounding checks
+                # still have to pass before the edit is accepted.
+                candidates = [
+                    key for key in operation
+                    if key != "anchor" and isinstance(key, str) and len(key) >= 64
+                ]
+                if len(candidates) == 1:
+                    replacement = candidates[0]
+                else:
+                    GeoRewriter._record_provider_validation("invalid_schema")
+                    return None
+            if not isinstance(replacement, str) or not replacement:
                 GeoRewriter._record_provider_validation("invalid_schema")
                 raise RewriteOutputError("Every rewrite operation requires a non-empty replacement")
+            normalized_operations.append({"anchor": anchor, "replacement": replacement})
         # Model responses may include non-operative annotations such as a
         # rationale. Strip those fields before execution; only the exact source
         # anchor and replacement text are executable, and both remain subject
         # to the normal anchor, completeness, and grounding checks.
-        normalized_operations = [
-            {"anchor": operation["anchor"], "replacement": operation["replacement"]}
-            for operation in operations
-        ]
         normalized_plan = {"version": "rewrite-plan-v1", "operations": normalized_operations}
         GeoRewriter._record_provider_validation("valid_plan", result=normalized_plan)
         return normalized_plan
@@ -712,7 +695,7 @@ class GeoRewriter:
                     # per-call output limit.
                     max_tokens=1024 if outreach_luna else OFFICIAL_REWRITE_MAX_TOKENS,
                     purpose="strategy_rewrite",
-                    response_format=self._outreach_rewrite_response_format() if outreach_luna else None,
+                    response_format={"type": "json_object"} if outreach_luna else None,
                 )
             except Exception as exc:
                 if "maximum context length" in str(exc):
