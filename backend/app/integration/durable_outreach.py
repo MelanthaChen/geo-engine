@@ -114,6 +114,36 @@ def public(row):
             'opportunity_ids':[row['opportunity_id']] if row['opportunity_id'] else [],'experiment_id':row['experiment_id'],
             'result':json.loads(row['result']) if row['result'] else None,'error':row['error'],'created_at':row['created_at'],'updated_at':row['updated_at']}
 
+def invitation_form_identity_match(profile: dict[str, Any], consent: dict[str, Any]) -> bool:
+    """Validate Outreach's audited invitation/form match without asserting mailbox ownership."""
+    identity = profile.get("identity") or {}
+    evidence = consent.get("invitation_form_match") or {}
+    if not isinstance(evidence, dict):
+        return False
+    website = str(identity.get("website") or "").strip().rstrip("/")
+    recipient = str(profile.get("invitation_recipient") or "").strip().casefold()
+    email = str(evidence.get("submitted_business_email") or "").strip().casefold()
+    email_domain = email.rsplit("@", 1)[-1] if "@" in email else ""
+    site_host = (urlparse(website).hostname or "").casefold().removeprefix("www.")
+    recipient_match = bool(email and email == recipient)
+    domain_match = bool(site_host and email_domain and
+                        (email_domain == site_host or email_domain.endswith("." + site_host)))
+    expected_email_match = "EXACT_INVITATION_RECIPIENT" if recipient_match else "SAME_COMPANY_DOMAIN" if domain_match else ""
+    return bool(
+        evidence.get("provider") == "INVITATION_AND_FORM_CONSENT_MATCH"
+        and evidence.get("invitation_reference") == consent.get("invitation_reference")
+        and str(evidence.get("invitation_recipient") or "").strip().casefold() == recipient
+        and str(evidence.get("website") or "").strip().rstrip("/") == website
+        and email == str(consent.get("representative_email") or "").strip().casefold()
+        and evidence.get("email_match") == expected_email_match
+        and bool(str(evidence.get("respondent_name") or "").strip())
+        and bool(str(evidence.get("respondent_role") or "").strip())
+        and evidence.get("authority_basis") in {"explicit_form_declaration", "self_declared_owner_role"}
+        and evidence.get("research_authorization") == "YES"
+        and evidence.get("mailbox_ownership_verified") is False
+        and evidence.get("google_identity_verified") is False
+    )
+
 def authorized_single_job(key, profile, enabled, allowed_key):
     """Fail closed for one explicitly configured, independently consented job."""
     identity = profile.get('identity') or {}
@@ -139,24 +169,20 @@ def authorized_single_job(key, profile, enabled, allowed_key):
         and bool(binding.get('invitation_reference'))
         and bool(binding.get('recorded_at'))
     )
+    invitation_form_match = invitation_form_identity_match(profile, consent)
     return bool(
         enabled and isinstance(allowed_key, str) and allowed_key.strip() == key
         and isinstance(invitation_id, str)
         and key == 'outreach-v2:' + invitation_id
         and urlparse(website).scheme == 'https' and bool(urlparse(website).hostname)
         and consent.get('status') == 'VERIFIED'
-        and consent.get('research_interest') == 'YES'
+        and consent.get('research_interest') in {'YES','NOT_ASKED'}
         and consent.get('research_authorization') == 'YES'
         and scoped_website == website
         and bool(consent.get('submission_id'))
-        and verified.get('provider') == 'GOOGLE_FORMS_VERIFIED'
-        and bool(verified.get('response_id'))
-        # Outreach's submission_id is its local consent row; response_id is
-        # Google's independently verified Forms response ID. They are distinct
-        # identifiers, so validate presence and the owner-bound respondent rather
-        # than incorrectly requiring cross-system ID equality.
-        and bool(str(verified.get('response_id') or '').strip())
-        and (ordinary_identity_match or owner_binding_match)
+        and (invitation_form_match or (verified.get('provider') == 'GOOGLE_FORMS_VERIFIED'
+             and bool(str(verified.get('response_id') or '').strip())
+             and ordinary_identity_match) or owner_binding_match)
     )
 
 def get_job(db,key):
@@ -171,7 +197,7 @@ def submit(db,key,profile):
     parsed=urlparse(url)
     if parsed.scheme!='https' or not parsed.hostname:raise ValueError('An authorized HTTPS website is required')
     if (consent.get('status')!='VERIFIED'
-        or consent.get('research_interest')!='YES'
+        or consent.get('research_interest') not in {'YES','NOT_ASKED'}
         or consent.get('research_authorization')!='YES'
         or consent.get('scope_website')!=url):
         raise ValueError('Independent interest, authorization and exact website scope are required')
@@ -205,7 +231,9 @@ def advance(db,key):
             if not row:raise LookupError('Research job not found')
             if row['status']=='COMPLETED':return public(row)
             allowed_keys={item.strip() for item in os.environ.get('GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST','').split(',') if item.strip()}
-            allowed_key=next(iter(allowed_keys)) if len(allowed_keys)==1 else ''
+            # Wildcard allows future authenticated Outreach submissions through
+            # the same exact consent, identity, and website checks above.
+            allowed_key=key if '*' in allowed_keys else next(iter(allowed_keys)) if len(allowed_keys)==1 else ''
             enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
             profile=json.loads(row['profile'])
             if not authorized_single_job(key,profile,enabled,allowed_key):
