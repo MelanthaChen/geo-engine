@@ -563,6 +563,37 @@ class GeoRewriter:
         )
 
     @staticmethod
+    def _outreach_rewrite_response_format() -> dict:
+        """Constrain GPT-6 outreach edits to executable JSON fields."""
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "geo_rewrite_plan",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "version": {"type": "string", "enum": ["rewrite-plan-v1"]},
+                        "operations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "anchor": {"type": "string"},
+                                    "replacement": {"type": "string"},
+                                },
+                                "required": ["anchor", "replacement"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "required": ["version", "operations"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    @staticmethod
     def _parse_operation_plan(raw: str) -> dict | None:
         candidate = raw.strip()
         if candidate.startswith("```"):
@@ -681,7 +712,7 @@ class GeoRewriter:
                     # per-call output limit.
                     max_tokens=1024 if outreach_luna else OFFICIAL_REWRITE_MAX_TOKENS,
                     purpose="strategy_rewrite",
-                    response_format={"type": "json_object"} if outreach_luna else None,
+                    response_format=self._outreach_rewrite_response_format() if outreach_luna else None,
                 )
             except Exception as exc:
                 if "maximum context length" in str(exc):
