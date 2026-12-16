@@ -179,7 +179,8 @@ def _bound_copy(copy, quotes):
     return _factual_words(copy) <= _factual_words(source)
 
 
-def validate_analysis(value, pages, query_rows, observations, competitors, competitor_pages):
+def validate_analysis(value, pages, query_rows, observations, competitors, competitor_pages, *,
+                      allow_same_page_alternates=False, diagnostics=None):
     indexed = {str(page["id"]): page for page in pages}
     queries = {row["id"]: row for row in query_rows}
     measured = {row["source_id"]: row for row in observations
@@ -210,8 +211,15 @@ def validate_analysis(value, pages, query_rows, observations, competitors, compe
     for row in _list(value.get("improvements"))[:4]:
         finding = raw_findings.get(str(row.get("finding_id")))
         page = indexed.get(str(row.get("page_id")))
-        if (not finding or not page or page["url"] in touched or finding["page_url"] != page["url"]
+        def rejected(code):
+            if diagnostics is not None:
+                diagnostics.append({"page_id": _text(row.get("page_id"), 70), "code": code})
+        if (not finding or not page or finding["page_url"] != page["url"]
                 or finding["section"] != row.get("section") or row.get("owner_confirmation")):
+            rejected("UNVALIDATED_FINDING_OR_OWNER_CONFIRMATION")
+            continue
+        if page["url"] in touched and not allow_same_page_alternates:
+            rejected("PAGE_ALREADY_HAS_AN_EDIT")
             continue
         original = _text(row.get("existing_quote"), 600)
         section_records = _list(page.get("sections"))
@@ -219,10 +227,12 @@ def validate_analysis(value, pages, query_rows, observations, competitors, compe
                              if item.get("heading") == finding["section"] and item.get("text")]
         if (len(original.split()) < 4 or not _exact(page["text"], original)
                 or (matching_sections and not any(_exact(block, original) for block in matching_sections))):
+            rejected("ORIGINAL_QUOTE_NOT_VERIFIED_IN_SECTION")
             continue
         keys = ["placement", "problem", "implementation", "rationale", "priority", "effort", "validation"]
         prepared = {name: _text(row.get(name), 550) for name in keys}
         if not all(prepared.values()) or not any(queries[key]["text"] in prepared["validation"] for key in finding["related_query_ids"]):
+            rejected("INCOMPLETE_IMPLEMENTATION_OR_MEASUREMENT_PLAN")
             continue
         blocks, refs = [], {page["id"]}
         quotes_to_record = {}
@@ -243,14 +253,18 @@ def validate_analysis(value, pages, query_rows, observations, competitors, compe
         proposed = "\n\n".join(blocks)
         if (len(proposed.split()) < 30 or _norm(proposed) == _norm(original)
                 or _UNSUPPORTED_OUTCOME.search(" ".join(prepared.values()))):
+            rejected("COPY_NOT_FACT_BOUND_OR_SUBSTANTIAL")
             continue
         if re.search(r"(?i)\breplac(?:e|ement|ing)\b", prepared["placement"] + " " + prepared["implementation"]):
             if (any(not _contains(proposed, term) for term in _CONDITIONS.findall(original))
                     or not set(re.findall(r"[$€£]?\d+(?:[.,]\d+)*%?", original))
                            <= set(re.findall(r"[$€£]?\d+(?:[.,]\d+)*%?", proposed))):
+                rejected("REPLACEMENT_REMOVES_VERIFIED_CONDITION_OR_NUMBER")
                 continue
+        edit_id = ("candidate:" + _fingerprint([finding["id"], original, proposed])[:22]
+                   if allow_same_page_alternates else "edit:" + finding["id"].split(":")[-1])
         edit = {
-            **prepared, "id": "edit:" + finding["id"].split(":")[-1], "finding_id": finding["id"],
+            **prepared, "id": edit_id, "finding_id": finding["id"],
             "page_url": page["url"], "section": finding["section"], "original_quote": original,
             "proposed_copy": proposed, "evidence_ids": sorted(refs),
             "related_query_ids": finding["related_query_ids"], "related_observation_ids": finding["related_observation_ids"],
@@ -265,9 +279,9 @@ def validate_analysis(value, pages, query_rows, observations, competitors, compe
     return findings, edits, {key: sorted(quotes) for key, quotes in exact_quotes.items()}
 
 
-def run_stage(stage, payload, *, provider, budget, store, job_key, replay_only=False):
+def run_stage(stage, payload, *, provider, budget, store, job_key, replay_only=False, instructions=None):
     """One paid invocation per stage; verified response checkpoint precedes settlement and parsing."""
-    instructions = {"understanding": _UNDERSTAND_INSTRUCTIONS, "analysis": _ANSWER_INSTRUCTIONS}[stage]
+    instructions = instructions or {"understanding": _UNDERSTAND_INSTRUCTIONS, "analysis": _ANSWER_INSTRUCTIONS}[stage]
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     if len(prompt.encode()) > 38_000:
         return None, "Business evidence exceeded the bounded semantic input size."

@@ -39,7 +39,7 @@ def _provider_time(value):
         return None
 
 
-def _artifact(source, edit):
+def _artifact(source, edit, *, strict=False):
     quote = edit.get("original_quote") or ""
     replacement = edit.get("proposed_copy") or ""
     if not isinstance(quote, str) or not isinstance(replacement, str) or not 30 <= len(replacement.split()):
@@ -59,13 +59,34 @@ def _artifact(source, edit):
     original = source[left:right]
     first, last = match.start() - left, match.end() - left
     location = " ".join(str(edit.get(key) or "") for key in ("placement", "implementation"))
-    replace = bool(re.search(r"\breplac(?:e|ing|ement)\b", location, re.I))
-    candidate = (original[:first] + replacement + original[last:] if replace else
-                 original[:last] + "\n\n" + replacement + original[last:])
+    action = "replace" if re.search(r"\breplac(?:e|ing|ement)\b", location, re.I) else "insert_after"
+    if strict:
+        # Prefer the declared placement itself; a separate instruction such as
+        # "do not replace the current copy" must not invert an additive edit.
+        placement = str(edit.get("placement") or "").strip()
+        instruction = str(edit.get("implementation") or "").strip()
+        opening = placement if re.match(
+            r"(?i)^(?:(?:replace|rewrite|substitute|add|insert|append|place)\b|(?:immediately\s+)?(?:before|after|under|below)\b)",
+            placement,
+        ) else instruction
+        if re.match(r"(?i)^(?:replace|rewrite|substitute)\b", opening):
+            action = "replace"
+        elif re.match(r"(?i)^(?:(?:add|insert|append|place)\b|(?:immediately\s+)?(?:before|after|under|below)\b)", opening):
+            orientation = re.search(r"(?i)\b(before|after|under|below)\b", opening)
+            action = "insert_before" if orientation and orientation[1].lower() == "before" else "insert_after"
+        else:
+            # Ambiguous location is not a reproducible intervention.
+            return None
+    if action == "replace":
+        candidate = original[:first] + replacement + original[last:]
+    elif action == "insert_before":
+        candidate = original[:first] + replacement + "\n\n" + original[first:]
+    else:
+        candidate = original[:last] + "\n\n" + replacement + original[last:]
     if candidate == original:
         return None
     return original, RewriteArtifact(document=candidate, plan={
-        "strategy": "validated_section_edit", "operation": "replace" if replace else "insert_after",
+        "strategy": "validated_section_edit", "operation": action,
         "page_url": edit["page_url"], "section": edit["section"],
         "recommendation_id": edit["id"], "source_span": [left, right],
         "target_quote_sha256": _hash(match.group()), "proposed_copy_sha256": _hash(replacement),
@@ -97,6 +118,63 @@ def _linked_refs(report, query, observation_ids, target_host):
     return list(unique.values())[:4]
 
 
+def _current_revision(job_key):
+    return job_key.endswith(":business-v3-experiment-v2")
+
+
+def _selectable_edits(report, *, alternates=False):
+    recommendations = report.get("recommendations") or []
+    yield from (edit for edit in recommendations if isinstance(edit, dict))
+    if not alternates:
+        return
+    allowed_findings = {row.get("id"): row for key in ("findings", "experimental_findings")
+                        for row in report.get(key) or [] if isinstance(row, dict) and row.get("id")}
+    for edit in report.get("experimental_candidates") or []:
+        if not isinstance(edit, dict):
+            continue
+        finding = allowed_findings.get(edit.get("finding_id"))
+        if (finding and finding.get("page_url") == edit.get("page_url")
+                and finding.get("section") == edit.get("section") and finding.get("observation")
+                and not finding.get("owner_confirmation")):
+            yield edit
+
+
+def bind_selected_intervention(report, certificate):
+    """Expose the exact independently validated edit without adding a second URL credit."""
+    from app.integration.visibility_quality import _url
+
+    if certificate.get("status") != "COMPLETE":
+        return False
+    target = _url(certificate.get("target_url"))
+    digest = certificate.get("proposed_copy_sha256")
+    selected = next((edit for edit in _selectable_edits(report, alternates=True)
+                     if edit.get("id") == certificate.get("recommendation_id")
+                     and _url(edit.get("page_url")) == target
+                     and isinstance(edit.get("proposed_copy"), str)
+                     and _hash(edit["proposed_copy"]) == digest), None)
+    if not selected:
+        return False
+    recommendations = report.get("recommendations") or []
+    updated = [item for item in recommendations if _url(item.get("page_url")) != target]
+    if not any(item.get("id") == selected["id"] and item.get("proposed_copy") == selected["proposed_copy"]
+               for item in recommendations):
+        # This is still one edit for the same page, and its verified finding
+        # remains the evidence behind the one tested copy. Do not change gate status.
+        finding = next((row for row in [*(report.get("findings") or []),
+                                       *(report.get("experimental_findings") or [])]
+                        if row.get("id") == selected.get("finding_id")), None)
+        if not finding:
+            return False
+        findings = list(report.get("findings") or [])
+        if not any(row.get("id") == finding["id"] for row in findings):
+            findings.append(finding)
+        report["findings"] = findings
+        index = next((i for i, item in enumerate(recommendations) if _url(item.get("page_url")) == target), len(updated))
+        updated.insert(index, selected)
+        report["recommendations"] = updated
+    return True
+
+
 def build_plan(report, audit, *, job_key):
     """Freeze one exact tested edit and its same-query observed comparison corpus."""
     from app.integration.visibility_quality import _host, _url
@@ -110,7 +188,8 @@ def build_plan(report, audit, *, job_key):
     observations = [row for row in (report.get("visibility") or {}).get("observations") or []
                     if row.get("status") == "MEASURED" and row.get("source_id") and row.get("measured_at")]
     saved = {_url(page.url): page for page in audit.pages}
-    for edit in report.get("recommendations") or []:
+    current = _current_revision(job_key)
+    for edit in _selectable_edits(report, alternates=current):
         url = _url(edit.get("page_url"))
         snapshot, page = saved.get(url), pages.get(url)
         if (edit.get("method") != "evidence_bound_llm" or edit.get("owner_confirmation") or not edit.get("id")
@@ -120,7 +199,7 @@ def build_plan(report, audit, *, job_key):
                 or not snapshot.content_sha256 or snapshot.content_sha256 != page.get("content_sha256")):
             continue
         source = ((snapshot.evidence_json or {}).get("content") or {}).get("body_text") or ""
-        copy = _artifact(source, edit)
+        copy = _artifact(source, edit, strict=current)
         if not copy:
             continue
         for query_id in edit.get("related_query_ids") or []:

@@ -71,3 +71,24 @@ def test_uncertain_prior_outcome_blocks_new_version(monkeypatch):
     old.reserve_model(MODEL, [], 100, grounded_query_id="uncertain", grounded_sequence=1)
     with pytest.raises(ProviderBudgetBlocked, match="unresolved"):
         OutreachProviderBudget(store, NEW).inherit_business_checkpoint(OLD)
+
+
+def test_second_experiment_revision_keeps_both_existing_ledgers(monkeypatch):
+    monkeypatch.setenv("GEO_OUTREACH_OPENAI_WEB_MODEL", MODEL)
+    store = Records()
+    old = OutreachProviderBudget(store, OLD)
+    old.authorize_business_v3()
+    q = "old"
+    settle_web(old, q, old.reserve_model(MODEL, [], 1024, grounded_query_id=q, grounded_sequence=1))
+    pilot = OutreachProviderBudget(store, NEW)
+    pilot.authorize_business_v3()
+    pilot.inherit_business_checkpoint(OLD)
+    q = "pilot"
+    settle_web(pilot, q, pilot.reserve_model(MODEL, [], 1024, grounded_query_id=q, grounded_sequence=2))
+    follow = OutreachProviderBudget(store, NEW.replace("-v1", "-v2"))
+    follow.authorize_business_v3()
+    follow.inherit_business_checkpoint(NEW, legacy_source_key=OLD)
+    assert follow.committed_and_reserved_cost == 0.66
+    assert follow.public_spending_summary()["surfaces"]["openai_web_recommendations"]["responses_settled"] == 2
+    with pytest.raises(ProviderBudgetBlocked, match="invitation revision"):
+        follow.inherit_business_checkpoint(NEW, legacy_source_key=OLD.replace("inv-same", "inv-other"))

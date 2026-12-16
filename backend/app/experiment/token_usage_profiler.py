@@ -12,7 +12,7 @@ from pathlib import Path
 
 from app.integration.business_versions import (
     EXPERIMENT_BUSINESS_VERSION, LEGACY_BUSINESS_VERSION,
-    is_experiment_business_job, is_supported_business_job,
+    business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
 )
 
 
@@ -126,13 +126,17 @@ class OutreachProviderBudget:
         return (self.MAX_EXPERIMENT_BUSINESS_MODEL_CALLS
                 if is_experiment_business_job(self.job_key) else self.MAX_MODEL_CALLS)
 
-    def inherit_business_checkpoint(self, source_key: str):
-        """Carry settled history into this revision's existing dollar ceiling."""
-        if (not is_experiment_business_job(self.job_key)
-                or source_key != self.job_key.removesuffix(":" + EXPERIMENT_BUSINESS_VERSION)
-                + ":" + LEGACY_BUSINESS_VERSION):
+    def inherit_business_checkpoint(self, source_key: str, *, legacy_source_key: str | None = None):
+        """Carry each proven earlier ledger into the original cumulative ceiling."""
+        base, _, version = self.job_key.rpartition(":")
+        prior_version = business_checkpoint_predecessor(version)
+        if (not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
+                or (legacy_source_key is not None and (version != EXPERIMENT_BUSINESS_VERSION
+                    or legacy_source_key != f"{base}:{LEGACY_BUSINESS_VERSION}"))):
             raise ProviderBudgetBlocked("The inherited spend is not bound to this invitation revision")
         source = OutreachProviderBudget(self.store, source_key)
+        if legacy_source_key:
+            source.inherit_business_checkpoint(legacy_source_key)
         if source.has_unsettled_provider():
             raise ProviderBudgetBlocked("The earlier version has unresolved provider usage")
         self._inherited_provider_summary = source.public_spending_summary()

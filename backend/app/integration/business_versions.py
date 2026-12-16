@@ -1,12 +1,24 @@
 """Version selectors for the authorization-bound business research pipeline."""
 
 LEGACY_BUSINESS_VERSION = "business-v3"
-EXPERIMENT_BUSINESS_VERSION = "business-v3-experiment-v1"
-BUSINESS_VERSIONS = frozenset({LEGACY_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSION})
+EXPERIMENT_PILOT_VERSION = "business-v3-experiment-v1"
+EXPERIMENT_BUSINESS_VERSION = "business-v3-experiment-v2"
+EXPERIMENT_BUSINESS_VERSIONS = frozenset({EXPERIMENT_PILOT_VERSION, EXPERIMENT_BUSINESS_VERSION})
+BUSINESS_VERSIONS = frozenset({LEGACY_BUSINESS_VERSION, *EXPERIMENT_BUSINESS_VERSIONS})
+
+
+def business_checkpoint_predecessor(version: str) -> str | None:
+    """Controlled upgrades may only read an exact predecessor."""
+    return {
+        EXPERIMENT_PILOT_VERSION: LEGACY_BUSINESS_VERSION,
+        EXPERIMENT_BUSINESS_VERSION: EXPERIMENT_PILOT_VERSION,
+    }.get(version)
 
 
 def is_experiment_business_job(job_key: str) -> bool:
-    return job_key.startswith("outreach-v2:inv-") and job_key.endswith(":" + EXPERIMENT_BUSINESS_VERSION)
+    return job_key.startswith("outreach-v2:inv-") and any(
+        job_key.endswith(":" + version) for version in EXPERIMENT_BUSINESS_VERSIONS
+    )
 
 
 def is_supported_business_job(job_key: str) -> bool:

@@ -14,7 +14,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 REPORT_VERSION = "business-v2"
 BUSINESS_REPORT_VERSION = "business-v3"
-EXPERIMENT_REPORT_VERSION = "business-v3-experiment-v1"
+EXPERIMENT_PILOT_VERSION = "business-v3-experiment-v1"
+EXPERIMENT_BUSINESS_VERSION = "business-v3-experiment-v2"
+EXPERIMENT_BUSINESS_VERSIONS = {EXPERIMENT_PILOT_VERSION, EXPERIMENT_BUSINESS_VERSION}
+EXPERIMENT_REPORT_VERSION = EXPERIMENT_PILOT_VERSION
 REPORT_SCHEMA = "geo-business-report/v2"
 MAX_QUERIES = 3
 TOP_K = 10
@@ -498,7 +501,7 @@ def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, p
     import os
     from app.integration.grounded_visibility import MODEL, measure_grounded
 
-    if automatic_authorized and job_key.endswith(f":{EXPERIMENT_REPORT_VERSION}"):
+    if automatic_authorized and any(job_key.endswith(f":{version}") for version in EXPERIMENT_BUSINESS_VERSIONS):
         if not budget or not store or getattr(budget, "job_key", None) != job_key:
             raise ValueError("No durable provider budget was bound to the authorized experimental job")
         if source_checkpoint is not None:

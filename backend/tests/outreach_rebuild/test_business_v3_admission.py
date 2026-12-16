@@ -105,3 +105,21 @@ def test_experiment_revision_only_adopts_same_completed_v3(db, monkeypatch):
     future_job = submit_business(db, "outreach-v2:inv-next:business-v3-experiment-v1", future)
     assert future_job["status"] == "QUEUED"
     assert get_job(db, "outreach-v2:inv-next:business-v3") is None
+
+
+def test_v2_controlled_experiment_requires_exact_completed_v1(db, monkeypatch):
+    monkeypatch.setenv("GEO_OUTREACH_BUSINESS_DAILY_RUNS", "3")
+    base = "outreach-v2:inv-follow"
+    current = profile("inv-follow")
+    pilot = base + ":business-v3-experiment-v1"
+    follow = base + ":business-v3-experiment-v2"
+    selector = dict(report_version="business-v3-experiment-v2", invitation_id=current["invitation_id"],
+                    submission_id=current["consent"]["submission_id"], profile_id=current["profile_id"],
+                    website=current["identity"]["website"])
+    with pytest.raises(ValueError, match="completed original"):
+        submit_versioned(db, follow, selector)
+    submit_business(db, pilot, {**current, "report_version": "business-v3-experiment-v1"})
+    update(db, pilot, property_id=9, audit_id=12, status="COMPLETED")
+    before = get_job(db, pilot)
+    assert submit_versioned(db, follow, selector)["status"] == "QUEUED"
+    assert get_job(db, pilot) == before

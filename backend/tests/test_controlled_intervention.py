@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import Base
 from app.experiment.token_usage_profiler import ProviderBudgetBlocked
-from app.integration.controlled_intervention import build_plan, run_controlled_intervention
+from app.integration.controlled_intervention import bind_selected_intervention, build_plan, run_controlled_intervention
 from app.models import Property, WebsiteAudit, WebsitePage
 
 
@@ -136,3 +136,45 @@ def test_ambiguous_paid_sample_cannot_be_replayed():
         assert first["experiment_id"] == second["experiment_id"]
         assert len(first["samples"]) == len(second["samples"]) == 1
         assert len(provider.prompts) == 2 and len(budget.reserved) == 2 and len(budget.settled) == 1
+
+
+def test_v2_tests_a_validated_same_page_alternate_without_upgrading_delivery():
+    database = create_engine("sqlite://")
+    Base.metadata.create_all(database)
+    with Session(database) as db:
+        audit, report = setup(db)
+        recommendation = report["recommendations"][0]
+        other_query = {"id": "q2", "text": "Where can I stay near Portland?"}
+        report["queries"].append(other_query)
+        report["visibility"]["observations"].append({
+            "status": "MEASURED", "query_id": "q2", "source_id": "o2", "measured_at": CAPTURED,
+        })
+        report["quality"] = {"status": "INCOMPLETE_DRAFT", "issues": ["Two distinct pages still required."]}
+        report["experimental_candidates"] = [{**recommendation, "id": "edit-alternate", "finding_id": "finding-alt",
+                                               "placement": "Add after the quoted opening sentence.",
+                                               "implementation": "Do not replace existing wording."}]
+        report["experimental_findings"] = [{
+            "id": "finding-alt", "page_url": recommendation["page_url"], "section": recommendation["section"],
+            "observation": "The lodging detail belongs near the existing breakfast description.",
+        }]
+        recommendation.update(related_query_ids=["q2"], related_observation_ids=["o2"])
+        prior = deepcopy(report)
+        assert build_plan(report, audit, job_key=KEY) is None
+        key = KEY.removesuffix("v1") + "v2"
+        plan = build_plan(report, audit, job_key=key)
+        assert plan["query_id"] == "q1" and plan["recommendation_id"] == "edit-alternate"
+        assert plan["rewrite_plan"]["operation"] == "insert_after"
+        assert QUOTE in plan["treatment"] and COPY in plan["treatment"]
+        provider = Provider()
+        result = run_controlled_intervention(
+            db, report, audit, store=Store(), job_key=key, budget=Budget(), provider=provider,
+        )
+        assert result["status"] == "COMPLETE" and len(provider.prompts) == 4
+        assert report == prior
+        assert bind_selected_intervention(report, result)
+        assert [row["id"] for row in report["recommendations"]] == ["edit-alternate"]
+        assert [row["id"] for row in report["findings"]] == ["finding-alt"]
+        assert report["quality"] == prior["quality"]
+        invalid = deepcopy(prior)
+        invalid["experimental_findings"].clear()
+        assert build_plan(invalid, audit, job_key=key) is None

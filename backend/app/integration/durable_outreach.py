@@ -6,7 +6,8 @@ from urllib.parse import urlparse
 from sqlalchemy import MetaData,Table,Column,String,Text,Integer,func,or_,select,text
 
 from app.integration.business_versions import (
-    BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, LEGACY_BUSINESS_VERSION,
+    BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
+    LEGACY_BUSINESS_VERSION, business_checkpoint_predecessor,
 )
 from app.integration.discovery_evidence import build_discovery_evidence
 
@@ -341,10 +342,10 @@ def submit_versioned(db, key, binding):
     version = binding["report_version"]
     v3 = version in BUSINESS_VERSIONS
     parent_key = _v3_base_key(key, binding) if v3 else versioned_job_parent(key, binding)
-    if version == EXPERIMENT_BUSINESS_VERSION:
-        # Only allowed on the exact, completed earlier v3 checkpoint. Normal new
-        # consent-bound registrations enter the experimental version directly.
-        parent_key = f"{parent_key}:{LEGACY_BUSINESS_VERSION}"
+    if predecessor := business_checkpoint_predecessor(version):
+        # Controlled upgrades use the exact completed predecessor. New
+        # consent-bound registrations enter the active version directly.
+        parent_key = f"{parent_key}:{predecessor}"
     if not parent_key or len(key) > 180:
         raise ValueError("A distinct, supported versioned Engine key is required")
     if not v3 and not versioned_job_authorized(key):
@@ -463,8 +464,8 @@ def advance(db,key):
                     mode = profile.get("_business_admission")
                     if mode not in {"routine", "controlled"}:
                         raise ValueError("Missing durable business admission")
-                    parent_key = (f"{base}:{LEGACY_BUSINESS_VERSION}"
-                                  if version == EXPERIMENT_BUSINESS_VERSION else base)
+                    predecessor = business_checkpoint_predecessor(version)
+                    parent_key = f"{base}:{predecessor}" if predecessor else base
                     parent = _completed_parent(db, parent_key) if mode == "controlled" else None
                     source_checkpoint = None
                     if parent:
@@ -473,14 +474,30 @@ def advance(db,key):
                         requested = {k: v for k, v in profile.items() if k not in excluded}
                         if encoded(requested) != encoded(previous):
                             raise ValueError("The controlled research binding no longer matches the original job")
-                        if version == EXPERIMENT_BUSINESS_VERSION:
+                        if version in EXPERIMENT_BUSINESS_VERSIONS:
                             source_result = json.loads(parent["result"]) if parent["result"] else None
                             if (not parent["audit_id"] or not isinstance(source_result, dict)
-                                    or source_result.get("report_version") != LEGACY_BUSINESS_VERSION
+                                    or source_result.get("report_version") != predecessor
                                     or not isinstance(source_result.get("report_evidence"), dict)):
                                 raise ValueError("The original experiment input checkpoint is unavailable")
                             source_checkpoint = {"job_key": parent_key, "result": source_result,
                                                  "audit_id": parent["audit_id"]}
+                            if version == EXPERIMENT_BUSINESS_VERSION:
+                                legacy_key = f"{base}:{LEGACY_BUSINESS_VERSION}"
+                                legacy = db.execute(select(job_table).where(job_table.c.id == legacy_key)).mappings().first()
+                                if legacy:
+                                    earlier = {k: v for k, v in json.loads(legacy["profile"]).items() if k not in excluded}
+                                    legacy_result = json.loads(legacy["result"]) if legacy["result"] else None
+                                    if (legacy["status"] != "COMPLETED" or legacy["audit_id"] != parent["audit_id"]
+                                            or legacy["property_id"] != parent["property_id"]
+                                            or encoded(earlier) != encoded(requested)
+                                            or not isinstance(legacy_result, dict)
+                                            or legacy_result.get("report_version") != LEGACY_BUSINESS_VERSION
+                                            or not isinstance(legacy_result.get("report_evidence"), dict)):
+                                        raise ValueError("The historical evidence cannot be verified against the experiment predecessor")
+                                    source_checkpoint["legacy_source"] = {
+                                        "job_key": legacy_key, "result": legacy_result, "audit_id": legacy["audit_id"],
+                                    }
                 except ValueError as exc:
                     update(db, key, status="BLOCKED_CONFIGURATION", error=str(exc)[:350])
                     return get_job(db, key)
@@ -518,7 +535,10 @@ def advance(db,key):
                 from app.experiment.token_usage_profiler import OutreachProviderBudget
                 with OutreachProviderBudget(store, key) as active_budget:
                     if source_checkpoint is not None:
-                        active_budget.inherit_business_checkpoint(source_checkpoint["job_key"])
+                        active_budget.inherit_business_checkpoint(
+                            source_checkpoint["job_key"],
+                            legacy_source_key=(source_checkpoint.get("legacy_source") or {}).get("job_key"),
+                        )
                     outcome = run_owner_research_pipeline(
                         db, profile={**profile, "property_id": property_id}, store_root=".unused",
                         job_key=key, durable_store=store, audit_id=audit.id, opportunity_id=None,

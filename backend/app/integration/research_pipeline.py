@@ -425,8 +425,13 @@ def _controlled_export_references(adapter, profile, report):
     if cert.get("status") != "COMPLETE":
         return {}, None, None, None
     bound = {name: profile[name] for name in ("source_profile_id", "source_profile_version", "property_id")}
+    from app.integration.visibility_quality import _url
+
     found = next((edit for edit in report.get("recommendations") or []
-                  if edit.get("id") == cert["recommendation_id"]), None)
+                  if edit.get("id") == cert["recommendation_id"]
+                  and _url(edit.get("page_url")) == _url(cert["target_url"])
+                  and isinstance(edit.get("proposed_copy"), str)
+                  and hashlib.sha256(edit["proposed_copy"].encode()).hexdigest() == cert["proposed_copy_sha256"]), None)
     if not found:
         raise ResearchPipelineBlocked("Controlled experimental result has no exact intervention in the report.")
 
@@ -478,14 +483,17 @@ def _controlled_export_references(adapter, profile, report):
 def _business_research_result(adapter, imported, profile, source_version, audit, job_key, store, discovery,
                               *, report_version, automatic_authorized=False, source_checkpoint=None):
     from app.experiment.token_usage_profiler import active_outreach_budget
-    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION, LEGACY_BUSINESS_VERSION
+    from app.integration.business_versions import (
+        BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
+        business_checkpoint_predecessor,
+    )
     from app.integration.visibility_quality import measure_report_visibility
 
     bound = _business_consent(profile)
     if not all(bound.values()) or not str(bound["scope_website"]).startswith("https://"):
         raise ResearchPipelineBlocked("Business research requires a complete exact consent binding")
     budget = active_outreach_budget()
-    controlled = report_version == EXPERIMENT_BUSINESS_VERSION
+    controlled = report_version in EXPERIMENT_BUSINESS_VERSIONS
     if source_checkpoint is not None and not controlled:
         raise ResearchPipelineBlocked("Only the controlled revision can adopt an immutable v3 source checkpoint.")
     if controlled and budget is None:
@@ -493,9 +501,10 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
     prior = {}
     if source_checkpoint is not None:
         prior = source_checkpoint.get("result") or {}
-        if (source_checkpoint.get("job_key") != f"outreach-v2:{bound['invitation_id']}:{LEGACY_BUSINESS_VERSION}"
+        predecessor = business_checkpoint_predecessor(report_version)
+        if (source_checkpoint.get("job_key") != f"outreach-v2:{bound['invitation_id']}:{predecessor}"
                 or source_checkpoint.get("audit_id") != audit.id or prior.get("audit_id") != audit.id
-                or prior.get("report_version") != LEGACY_BUSINESS_VERSION
+                or prior.get("report_version") != predecessor
                 or prior.get("source_profile_id") != imported["source_profile_id"]
                 or prior.get("property_id") != audit.property_id or prior.get("consent_evidence") != bound):
             raise ResearchPipelineBlocked("Legacy baseline does not match the exact business and consent.")
@@ -534,9 +543,12 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
         pending = budget.has_unsettled_provider()
         report.setdefault("research_progress", {})["unsettled_provider"] = pending
     if controlled and (not pending or (input_checkpoint is not None and budget.only_unsettled_controlled_samples())):
-        from app.integration.controlled_intervention import run_controlled_intervention
+        from app.integration.controlled_intervention import bind_selected_intervention, run_controlled_intervention
 
         intervention = run_controlled_intervention(adapter.db, report, audit, store=store, job_key=job_key, budget=budget)
+        if (report_version == EXPERIMENT_BUSINESS_VERSION and intervention["status"] == "COMPLETE"
+                and not bind_selected_intervention(report, intervention)):
+            raise ResearchPipelineBlocked("Measured intervention did not match a validated recommendation revision.")
         report["controlled_intervention"] = intervention
         report.setdefault("research_progress", {})["controlled_intervention"] = intervention["status"]
         report["research_progress"]["unsettled_provider"] = budget.has_unsettled_provider()
@@ -545,7 +557,7 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
             issue = "A valid paired controlled intervention was not completed: " + str(intervention.get("reason") or "unknown")
             report.setdefault("quality", {}).setdefault("issues", []).append(issue)
             report["quality"]["status"] = "INCOMPLETE_DRAFT"
-    if report_version in {LEGACY_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSION} and report.get("research_progress", {}).get("unsettled_provider"):
+    if report_version in BUSINESS_VERSIONS and report.get("research_progress", {}).get("unsettled_provider"):
         return {"status": "BLOCKED_CONFIGURATION",
                 "error": "A provider request is unresolved; reconcile its persisted stage before resuming."}
     updated_profile = {**imported, "source_profile_version": source_version}

@@ -18,7 +18,9 @@ from app.integration.visibility_quality import (
     REPORT_SCHEMA, _digest, _format_queries, _host, _measure_exa, _scope_pages, _url, create_report_evidence,
 )
 
-RELEASE_VERSION = "business-v3-experiment-v1"
+PILOT_VERSION = "business-v3-experiment-v1"
+RELEASE_VERSION = PILOT_VERSION  # retained for prior tests and stable source lineage
+V2_RELEASE_VERSION = "business-v3-experiment-v2"
 RECOVERY_PROTOCOL = "frozen-business-checkpoint/v1"
 
 
@@ -60,6 +62,29 @@ def _previous_source(store, job_key, source, pages, identity):
     if not isinstance(root_id, str) or _record(store, root_id) != old_result:
         raise ValueError("Original Engine export is missing or no longer matches the bound result")
     return old_key, prior
+
+
+def _source_versions(store, job_key, source, pages, identity):
+    if not job_key.endswith(":" + V2_RELEASE_VERSION):
+        old_key, prior = _previous_source(store, job_key, source, pages, identity)
+        return old_key, prior, None, None
+    pilot_key = job_key.removesuffix(":" + V2_RELEASE_VERSION) + ":" + PILOT_VERSION
+    legacy_source = source.get("legacy_source") or {}
+    old_key, prior = _previous_source(store, pilot_key, legacy_source, pages, identity)
+    pilot_result = source.get("result") or {}
+    pilot = pilot_result.get("report_evidence") or {}
+    if (source.get("job_key") != pilot_key or pilot_result.get("report_version") != PILOT_VERSION
+            or not source.get("audit_id") or source["audit_id"] != legacy_source.get("audit_id")
+            or pilot_result.get("audit_id") != source["audit_id"]
+            or pilot.get("schema_version") != REPORT_SCHEMA
+            or (pilot.get("recovery") or {}).get("source_audit_id") != source["audit_id"]
+            or pilot_result.get("consent_evidence") != (legacy_source.get("result") or {}).get("consent_evidence")
+            or not pilot_result.get("record_id") or _record(store, pilot_result["record_id"]) != pilot_result):
+        raise ValueError("Existing v1 artifact does not match this immutable baseline and original consent")
+    signature = lambda rows: {p["id"]: (_url(p.get("url")), p.get("content_sha256")) for p in rows}
+    if signature(pilot.get("pages") or []) != signature(prior.get("pages") or []):
+        raise ValueError("Existing v1 evidence uses a changed capture")
+    return old_key, prior, pilot_key, pilot
 
 
 def _prior_ledger(store, old_key):
@@ -131,6 +156,35 @@ def _matching_saved_rows(store, sample, prefix, platform, ledger):
             raise ValueError("A historical measured result is missing its surface evidence")
         valid[query["id"]] = row
     return valid, raw, attempted
+
+
+def _pilot_baselines(store, identity, pilot_key, pilot, sample, grounded, exa):
+    ledger, closed = _prior_ledger(store, pilot_key)
+    if not closed:
+        raise ValueError("Existing v1 provider spend is not reconciled; baseline requests were not replayed")
+    has_new_baselines = (any(row.get("grounded_query_id") for row in ledger["reserve_model"].values())
+                         or bool(ledger["reserve_search"]))
+    if has_new_baselines:
+        _, paid_sample, grounded_prefix, exa_prefix = _exact_plans(store, pilot_key, identity, pilot)
+        if sample != paid_sample:
+            raise ValueError("Existing v1 provider intent plan differs from original capture")
+        model, model_raw, model_attempted = _matching_saved_rows(store, sample, grounded_prefix, PLATFORM_ID, ledger)
+        search, search_raw, search_attempted = _matching_saved_rows(store, sample, exa_prefix, "exa", ledger)
+    else:
+        model, model_raw, model_attempted = {}, [], set()
+        search, search_raw, search_attempted = {}, [], set()
+    if set(model) & set(grounded) or set(search) & set(exa):
+        raise ValueError("Existing v1 contains an unexpected repeat of an accepted baseline observation")
+    current = {PLATFORM_ID: {**grounded, **model}, "exa": {**exa, **search}}
+    published = (pilot.get("visibility") or {}).get("observations") or []
+    for surface, values in current.items():
+        for qid, raw in values.items():
+            matched = [row for row in published if row.get("platform_id") == surface and row.get("query_id") == qid
+                       and row.get("status") == "MEASURED" and raw.get("source_id") == row.get("source_id")]
+            keys = ("answer_excerpt", "citation_evidence", "provider_response_id", "measured_at") if surface == PLATFORM_ID else ("results", "measured_at")
+            if len(matched) != 1 or any(matched[0].get(key) != raw.get(key) for key in keys):
+                raise ValueError("Existing v1 result changed an archived provider response or query")
+    return current[PLATFORM_ID], current["exa"], ledger, published, model_raw, search_raw, model_attempted, search_attempted
 
 
 def _archived_semantic(store, old_key, stage, ledger, payload):
@@ -274,7 +328,7 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
     import os
 
     identity, pages = discovery.get("identity") or {}, _scope_pages(discovery)
-    old_key, prior = _previous_source(store, job_key, source_checkpoint, pages, identity)
+    old_key, prior, pilot_key, pilot = _source_versions(store, job_key, source_checkpoint, pages, identity)
     ledger, closed = _prior_ledger(store, old_key)
     all_queries, sample, grounded_prefix, exa_prefix = _exact_plans(store, old_key, identity, prior)
     eligible_pages = {page["id"] for page in pages}
@@ -288,6 +342,14 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
     grounded, original_grounded, grounded_attempted = _matching_saved_rows(
         store, sample, grounded_prefix, PLATFORM_ID, ledger)
     exa, original_exa, exa_attempted = _matching_saved_rows(store, sample, exa_prefix, "exa", ledger)
+    pilot_ledger, pilot_observations = None, []
+    if pilot_key:
+        grounded, exa, pilot_ledger, pilot_observations, pilot_grounded_raw, pilot_exa_raw, pga, pea = _pilot_baselines(
+            store, identity, pilot_key, pilot, sample, grounded, exa)
+        grounded_attempted |= pga
+        exa_attempted |= pea
+    else:
+        pilot_grounded_raw, pilot_exa_raw = [], []
     initial = {PLATFORM_ID: deepcopy(grounded), "exa": deepcopy(exa)}
     replay_only = bool(budget and getattr(budget, "only_unsettled_controlled_samples", lambda: False)())
     if enable_new_work and (not closed or not budget or budget.job_key != job_key):
@@ -301,19 +363,19 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
                 configured = ProviderManager.get_provider("chatgpt")
                 grounded_provider = grounded_provider or configured
                 semantic_provider = semantic_provider or configured
-        if ((replay_only or (grounded_provider is not None
+        if (not pilot_key and (replay_only or (grounded_provider is not None
                              and os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() == MODEL))
                 and len(grounded) < len(sample)):
             results, _ = measure_grounded(sample, identity, budget=budget, store=store, job_key=job_key,
                 provider_getter=lambda: grounded_provider, inherited_observations=grounded, replay_only=replay_only)
             grounded = {item["query_id"]: item for item in results}
-        if len(exa) < len(sample):
+        if not pilot_key and len(exa) < len(sample):
             results, _ = _measure_exa(sample, identity, budget=budget, store=store, job_key=job_key,
                                       provider=provider, inherited_observations=exa, replay_only=replay_only)
             exa = {item["query_id"]: item for item in results}
 
-    raw_by_surface = {PLATFORM_ID: {r["query_id"]: r for r in original_grounded},
-                      "exa": {r["query_id"]: r for r in original_exa}}
+    raw_by_surface = {PLATFORM_ID: {r["query_id"]: r for r in original_grounded + pilot_grounded_raw},
+                      "exa": {r["query_id"]: r for r in original_exa + pilot_exa_raw}}
     sample_ids = {query["id"] for query in sample}
     observations = []
     for query in all_queries:
@@ -352,6 +414,61 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
     findings, edits, quotes = validate_analysis(old_analysis, pages, sample, observations,
                                                 report["competitors"], competitor_pages)
     reused_analysis = bool(old_analysis)
+    experiments = []
+    experiment_findings = []
+    repair_diagnostics = []
+    focused_assignments = []
+    if pilot_key:
+        from app.integration.focused_analysis import (
+            FOCUSED_REPAIR_INSTRUCTIONS, check_assignment_outputs, repair_assignments,
+        )
+        pilot_context = _analysis_context(context, understood, sample, pilot_observations,
+                                          pilot.get("competitors") or [], pilot.get("competitor_evidence") or [])
+        pilot_analysis, pilot_reason = _archived_semantic(store, pilot_key, "analysis", pilot_ledger, pilot_context)
+        analysis_reason = analysis_reason or pilot_reason
+        archives = [(old_analysis, "REVALIDATED_V3_ARCHIVE"), (pilot_analysis, "REVALIDATED_V1_ARCHIVE")]
+        focused_assignments = repair_assignments(pages, sample, observations, competitor_pages, identity)
+        if (enable_new_work and anchored_queries and valid_facts and len(edits) < 2
+                and focused_assignments and (semantic_provider or replay_only)
+                and (not budget.has_unsettled_provider() or replay_only)):
+            bypage = {page["id"]: page for page in pages}
+            assigned = [bypage[item["page_id"]] for item in focused_assignments]
+            supporting = [page for page in pages if page not in assigned]
+            compact = compact_pages(assigned + supporting)
+            payload = _analysis_context({**context, "pages": compact}, understood, sample, observations,
+                                        report["competitors"], competitor_pages)
+            payload["required_assignments"] = focused_assignments
+            raw, repair_reason = run_stage("analysis", payload, provider=semantic_provider, budget=budget,
+                                           store=store, job_key=job_key, replay_only=replay_only,
+                                           instructions=FOCUSED_REPAIR_INSTRUCTIONS)
+            value, assignment_issues = check_assignment_outputs(raw or {}, focused_assignments)
+            archives.append((value, "VALIDATED_FOCUSED_REPAIR"))
+            repair_diagnostics.extend(assignment_issues)
+            analysis_reason = repair_reason or analysis_reason
+        elif not focused_assignments:
+            repair_diagnostics.append({"code": "NO_DISTINCT_EVIDENCE_LINKED_FOCUS_PAGE"})
+        seen_urls = {edit["page_url"] for edit in edits}
+        seen_candidates = set()
+        for value, provenance in archives:
+            more_findings, more_edits, more_quotes = validate_analysis(value, pages, sample, observations,
+                report["competitors"], competitor_pages, allow_same_page_alternates=True,
+                diagnostics=repair_diagnostics)
+            by_finding = {item["id"]: item for item in more_findings}
+            for candidate in more_edits:
+                if candidate["id"] in seen_candidates:
+                    continue
+                candidate.update(method="evidence_bound_llm", analysis_provenance=provenance)
+                experiments.append(candidate)
+                linked = by_finding.get(candidate["finding_id"])
+                if linked and linked["id"] not in {item["id"] for item in experiment_findings}:
+                    experiment_findings.append(linked)
+                seen_candidates.add(candidate["id"])
+                if linked and candidate["page_url"] not in seen_urls:
+                    edits.append(candidate)
+                    findings.append(linked)
+                    seen_urls.add(candidate["page_url"])
+            for pid, original_quotes in more_quotes.items():
+                quotes.setdefault(pid, []).extend(original_quotes)
     fresh_grounded = any(item.get("status") == "MEASURED" and item.get("target_resolution") in
                          {"VERIFIED_PRESENT", "VERIFIED_ABSENT"} and not item.get("reused_historical_observation")
                          for item in observations if item["platform_id"] == PLATFORM_ID)
@@ -362,7 +479,7 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
     adequate_to_design = (bool(resolved_gaps) and comparable_competition and
                           sum(row.get("status") == "MEASURED" and row["platform_id"] == "exa"
                               for row in observations) >= 3)
-    if (enable_new_work and (semantic_provider or replay_only) and anchored_queries and valid_facts
+    if (not pilot_key and enable_new_work and (semantic_provider or replay_only) and anchored_queries and valid_facts
             and len(edits) < 2 and adequate_to_design and len(pages) >= 2
             and (fresh_grounded or independently_resolved) and
             (not budget.has_unsettled_provider() or replay_only)):
@@ -384,7 +501,7 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
             page["exact_quotes"] = sorted(set(quotes[page["id"]]))
     for edit in edits:
         edit["method"] = "evidence_bound_llm"
-        edit["analysis_provenance"] = "REVALIDATED_ARCHIVE" if reused_analysis else "NEW_VALIDATED_STAGE"
+        edit.setdefault("analysis_provenance", "REVALIDATED_ARCHIVE" if reused_analysis else "NEW_VALIDATED_STAGE")
     resolved_grounded = {item["query_id"] for item in observations if item["platform_id"] == PLATFORM_ID and
                          item.get("target_resolution") in {"VERIFIED_PRESENT", "VERIFIED_ABSENT"}}
     coverage = {
@@ -405,6 +522,10 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
                                  "method": "revalidated_frozen_queries", "query_ids": [query["id"] for query in sample],
                                  "distinct_intents": len({str(query["intent"]).casefold() for query in sample})},
         recovery={"protocol": RECOVERY_PROTOCOL, "source_audit_id": source_checkpoint["audit_id"], **coverage},
+        **({"experimental_candidates": experiments, "experimental_findings": experiment_findings,
+            "analysis_repair": {"scope": "PRESERVED_BASELINE_DISTINCT_FOCUS_PAGES",
+                                "assignments": focused_assignments, "diagnostics": repair_diagnostics[:30],
+                                "recovered_candidates": len(experiments)}} if pilot_key else {}),
         provider_budget=(budget.public_spending_summary() if budget is not None else deepcopy(prior.get("provider_budget") or {})),
     )
     issues = [text for text in report["quality"]["issues"]

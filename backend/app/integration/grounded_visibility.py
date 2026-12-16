@@ -307,15 +307,22 @@ def _listing_snapshot(page_url):
     from app.services.website_audit.public_site_crawl import crawl_scoped_website
 
     captures = crawl_scoped_website(page_url, page_limit=1, timeout_seconds=7)
+    crawl_failures = getattr(captures, "diagnostics", {}) or {}
+    if not captures.responses:
+        if crawl_failures.get("robots_unavailable_or_restricted"):
+            return {"failure": "ROBOTS_POLICY_UNAVAILABLE_OR_RESTRICTED"}
+        if crawl_failures.get("robots_disallowed") or crawl_failures.get("robots_meta_restricted"):
+            return {"failure": "AUTOMATED_ACCESS_DISALLOWED"}
+        return {"failure": "SCOPED_ENTITY_HTML_UNAVAILABLE"}
     for capture in captures.responses:
         if getattr(capture, "status_code", None) != 200:
             continue
         dom = BeautifulSoup(capture.html, "html.parser")
         content = extract_business_content(capture.html, url=capture.url)
-        main = dom.find("main") or dom.find(attrs={"role": "main"}) or dom.find("article")
+        main, scope = _entity_region(dom)
         if not main:
-            continue
-        for tag in main.select("header, footer, nav, aside, script, style, template"):
+            return {"failure": "NO_SINGLE_SCOPED_ENTITY_REGION"}
+        for tag in main.select("footer, nav, aside, script, style, template, [role=banner], [role=navigation]"):
             tag.decompose()
         labels = [tag.get_text(" ", strip=True) for tag in main.find_all(("h1", "h2"))][:8]
         links = [urljoin(capture.url, str(link["href"])) for link in main.find_all("a", href=True)][:120]
@@ -323,9 +330,42 @@ def _listing_snapshot(page_url):
             "url": capture.url, "title": content.get("title"), "labels": labels,
             "text": main.get_text(" ", strip=True)[:22_000], "links": links,
             "captured_at": getattr(capture, "captured_at", None) or datetime.now(timezone.utc).isoformat(),
-            "structured_facts": content.get("public_business_facts") or [],
+            "structured_facts": content.get("public_business_facts") or [], "content_scope": scope,
         }
-    return None
+    return {"failure": "SCOPED_ENTITY_HTML_UNAVAILABLE"}
+
+
+def _entity_region(dom):
+    """Never use body/global navigation as a listing evidence region."""
+    def usable(element):
+        if not element:
+            return False
+        headings = element.find_all("h1")
+        return len(headings) == 1 and headings[0].get_text(" ", strip=True) and len(
+            element.get_text(" ", strip=True)
+        ) <= 22_000
+
+    for root in dom.select("main, [role=main], article, [itemtype*='LocalBusiness'], [itemtype*='LodgingBusiness']"):
+        if usable(root):
+            return root, "SEMANTIC_MAIN"
+    # Some publishers place one listing heading and labeled details in a
+    # div/section instead of a semantic main. Never widen past its local
+    # ancestors or accept a generic wrapper, roundup or global page body.
+    headings = [tag for tag in dom.find_all("h1") if not tag.find_parent(["nav", "footer", "aside"])]
+    if len(headings) != 1:
+        return None, None
+    for parent in list(headings[0].parents)[:5]:
+        if parent.name in {"body", "html", "[document]"}:
+            break
+        if parent.name not in {"div", "section", "article"} or not usable(parent):
+            continue
+        text = parent.get_text(" ", strip=True)
+        address_field = bool(re.search(r"(?i)\b(?:address|location)\b", text) and re.search(r"\b\d{5}\b", text))
+        website_field = any(re.search(r"(?i)\b(?:website|homepage|visit site)\b|^https?://", link.get_text(" ", strip=True))
+                            for link in parent.find_all("a", href=True))
+        if address_field and website_field and not parent.select_one("nav, [role=navigation]"):
+            return parent, "LOCAL_ENTITY_DETAIL"
+    return None, None
 
 
 def _entity_heading(value, target):
@@ -401,14 +441,17 @@ def _verified_entity(citation, snapshot, identity, source_id, proof_id):
         "verification": "INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK",
         "name_evidence": next((label for label in labels if _entity_heading(label, verified_name)), title)[:240],
         "address_evidence": observed_address_text or structured_address,
+        "content_scope": snapshot.get("content_scope") or "INDEPENDENT_SCOPED_LISTING",
     }
 
 
-def _independent_proof(citation, identity, source_id, *, store, job_key, citation_fetcher):
+def _independent_proof(citation, identity, source_id, *, store, job_key, citation_fetcher, diagnostics=None):
     from app.integration.visibility_quality import _url
 
     url = _url(citation.get("url"))
     if not url.startswith("https://"):
+        if diagnostics is not None:
+            diagnostics.append({"citation_id": citation.get("id"), "code": "CITATION_NOT_HTTPS"})
         return None
     bind = {"protocol": ADJUDICATION_PROTOCOL, "source_observation_id": source_id,
             "citation_id": citation.get("id"), "url": url,
@@ -418,13 +461,22 @@ def _independent_proof(citation, identity, source_id, *, store, job_key, citatio
     ).hexdigest()[:32]
     saved = store.get_record(proof_id)
     if saved is not None:
-        return saved.get("evidence") if saved.get("binding") == bind else None
+        if saved.get("binding") != bind:
+            return None
+        if not saved.get("evidence") and diagnostics is not None:
+            diagnostics.append({"citation_id": citation.get("id"), "code": saved.get("diagnostic") or "UNVERIFIED_CAPTURE"})
+        return saved.get("evidence")
+    diagnostic = None
     try:
         snapshot = (citation_fetcher or _listing_snapshot)(url)
         evidence = _verified_entity(citation, snapshot, identity, source_id, proof_id)
+        if not evidence:
+            diagnostic = (snapshot or {}).get("failure") or "ENTITY_NAME_ADDRESS_OR_OFFICIAL_LINK_UNPROVEN"
     except (ValueError, TypeError, OSError, TimeoutError):
-        evidence = None
-    saved = {"record_id": proof_id, "binding": bind, "evidence": evidence}
+        evidence, diagnostic = None, "SCOPED_ENTITY_FETCH_UNAVAILABLE"
+    saved = {"record_id": proof_id, "binding": bind, "evidence": evidence, "diagnostic": diagnostic}
+    if diagnostic and diagnostics is not None:
+        diagnostics.append({"citation_id": citation.get("id"), "code": diagnostic})
     store.append("outreach_entity_proof", saved)
     if store.get_record(proof_id) != saved:
         raise ValueError("Entity proof could not be saved against its exact observation")
@@ -442,6 +494,7 @@ def adjudicate_archived_observation(observation, identity, *, store, job_key, sa
     row["source_observation_id"] = row.get("source_id")
     state = "UNRESOLVED"
     row["identity_evidence"] = []
+    row["identity_diagnostics"] = []
     if row.get("status") != "MEASURED":
         row["target_resolution"] = "FAILED" if sampled else "UNSAMPLED"
         return row
@@ -467,7 +520,7 @@ def adjudicate_archived_observation(observation, identity, *, store, job_key, sa
         for citation in [item for item in citations if item["id"] in refs
                          and _host(item.get("url")) and _host(item.get("url")) != first_party][:2]:
             proof = _independent_proof(citation, identity, row["source_id"], store=store,
-                                       job_key=job_key, citation_fetcher=citation_fetcher)
+                                       job_key=job_key, citation_fetcher=citation_fetcher, diagnostics=row["identity_diagnostics"])
             if proof:
                 matched.append(proof)
         if matched:
