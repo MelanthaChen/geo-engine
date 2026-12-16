@@ -176,3 +176,42 @@ def test_semantic_completion_keeps_exact_trial_and_does_not_remeasure():
     assert result["recommendations"][1]["experimental_support"] == "UNTESTED_HYPOTHESIS"
     assert result["semantic_analysis"]["status"] == "VALIDATED"
     assert source["report_evidence"] == report
+
+
+def test_exa_exact_archived_snippet_is_entity_evidence_not_a_second_discovery_result():
+    from app.integration.grounded_visibility import adjudicate_with_archived_exa
+    from app.integration.evidence_recovery import _settled_exact_exa
+    from app.integration.visibility_quality import _observation, _digest, _format_queries, REPORT_SCHEMA
+    from test_business_report_visibility import doc
+
+    db, discovery, _, rows = build_source()
+    observed = adjudicate_archived_observation(rows[0], discovery["identity"], store=db, job_key=NEW,
+                                                citation_fetcher=lambda url: {"failure": "SCOPED_FETCH_UNAVAILABLE"})
+    raw_plan = db.get_record(rows[0]["source_id"].rsplit(":", 1)[0] + ":plan")
+    queries = _format_queries({**discovery, "queries": raw_plan["queries"]})
+    prefix = "outreach-visibility:" + _digest(OLD)[:24]
+    db.append("outreach_visibility_plan", {"record_id": prefix + ":plan", "queries": queries,
+                                          "website": discovery["identity"]["website"],
+                                          "schema_version": REPORT_SCHEMA, "top_k": 10})
+    listing = doc(1, "Owl House Inn | Tourism Office", LISTING, "Address: 10 River Road, Example Harbor, ME 01234.")
+    exa = _observation(queries[0], [listing], discovery["identity"], prefix + ":1", "exa-test")
+    exa.update(record_id=prefix + ":1", reservation_sequence=1)
+    db.append("outreach_visibility_observation", deepcopy(exa))
+    db.append("outreach_provider_budget", {"record_id": "exa-reserve", "job_key": OLD, "event": "reserve_search",
+                                           "sequence": 1, "visibility_query_id": queries[0]["id"]})
+    db.append("outreach_provider_budget", {"record_id": "exa-settle", "job_key": OLD, "event": "settle_search",
+                                           "sequence": 1, "provider": "exa"})
+    assert _settled_exact_exa(db, [OLD], queries, discovery["identity"], exa)
+    result = adjudicate_with_archived_exa(observed, exa, discovery["identity"], store=db, job_key=NEW)
+    assert result["target_resolution"] == "VERIFIED_PRESENT"
+    assert result["provider_response_id"] == observed["provider_response_id"]
+    assert result["citation_evidence"] == observed["citation_evidence"]
+    assert result["identity_evidence"][0]["exa_request_id"] == "exa-test"
+    assert result["identity_evidence"][0]["official_website"] is None
+    assert observed["target_resolution"] == "UNRESOLVED"
+    for field, bad in [("title", "Inns With Great Breakfasts"), ("url", LISTING + "-other"),
+                       ("snippet", "Premier Choice in Example Harbor, Maine.")]:
+        drifted = deepcopy(exa)
+        drifted["results"][0][field] = bad
+        assert not _settled_exact_exa(db, [OLD], queries, discovery["identity"], drifted)
+        assert adjudicate_with_archived_exa(observed, drifted, discovery["identity"], store=db, job_key=NEW) == observed

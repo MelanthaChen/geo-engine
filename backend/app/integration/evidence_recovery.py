@@ -708,6 +708,10 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
             [q["id"] for q in sample] != validation["query_ids"] or queries != report["queries"]):
         raise ValueError("Cannot recover the frozen query set")
     observations = report["visibility"]["observations"]
+    search_rows = {r["query_id"]: r for r in observations
+                   if r.get("platform_id") == "exa" and r.get("status") == "MEASURED"}
+    source_keys = [source_key, source_checkpoint.get("pilot_budget_key"),
+                   (source_checkpoint.get("legacy_source") or {}).get("job_key")]
     for index, row in enumerate(observations):
         if (row.get("platform_id") != PLATFORM_ID or row.get("status") != "MEASURED"
                 or row.get("target_resolution") != "UNRESOLVED"):
@@ -716,8 +720,15 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
         if not raw or any(row.get(k) != raw.get(k) for k in (
                 "source_id", "query_id", "answer_excerpt", "citation_evidence", "measured_at", "provider_response_id")):
             raise ValueError("Unresolved observation does not match the exact saved response")
-        observations[index] = adjudicate_archived_observation(
+        observation = adjudicate_archived_observation(
             raw, identity, store=store, job_key=job_key, citation_fetcher=citation_fetcher)
+        if observation.get("target_resolution") == "UNRESOLVED":
+            exa = search_rows.get(row["query_id"])
+            if exa and _settled_exact_exa(store, source_keys, sample, identity, exa):
+                from app.integration.grounded_visibility import adjudicate_with_archived_exa
+                observation = adjudicate_with_archived_exa(observation, exa, identity, store=store,
+                                                            job_key=job_key)
+        observations[index] = observation
         observations[index]["reused_historical_observation"] = True
     rebuilt = create_report_evidence({**discovery, "queries": queries}, observations, include_legacy_edits=False)
     report["visibility"] = rebuilt["visibility"]
@@ -752,3 +763,27 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
         issues.append(reason)
     report["quality"] = {"issues": issues, "status": "INCOMPLETE_DRAFT" if issues else "READY_FOR_ADMIN_REVIEW"}
     return report
+
+
+def _settled_exact_exa(store, source_keys, sample, identity, row):
+    """Validate the durable placement request and exact original result rows before using a snippet."""
+    keys = ("source_id", "provider_request_id", "query_id", "measured_at", "top_k", "results")
+    for key in filter(None, source_keys):
+        prefix = "outreach-visibility:" + _digest(key)[:24]
+        ident = str(row.get("source_id") or "")
+        if not ident.startswith(prefix + ":"):
+            continue
+        plan = _record(store, prefix + ":plan") or {}
+        if (plan.get("schema_version") != REPORT_SCHEMA or plan.get("queries") != sample
+                or _url(plan.get("website")) != _url(identity.get("website"))
+                or not row.get("provider_request_id") or not _exact_timestamp(row.get("measured_at"))):
+            return False
+        ledger, closed = _prior_ledger(store, key)
+        if not closed:
+            return False
+        matching = _matching_saved_rows(store, sample, prefix, "exa", ledger)[0]
+        saved = matching.get(row["query_id"])
+        if not saved or any(row.get(k) != saved.get(k) for k in keys):
+            return False
+        return True
+    return False

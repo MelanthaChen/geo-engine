@@ -540,3 +540,74 @@ def adjudicate_archived_observation(observation, identity, *, store, job_key, sa
         row.update(target_appeared=None, target_recommended=None, target_position=None, mentions=None)
     row["target_resolution"] = state
     return row
+
+
+EXA_IDENTITY_VERIFICATION = "ARCHIVED_EXA_EXACT_LISTING_NAME_FULL_ADDRESS_LOCALITY"
+
+
+def adjudicate_with_archived_exa(observation, exa, identity, *, store, job_key):
+    """Use already captured same-query listing data; never search again or infer from its rank."""
+    from copy import deepcopy
+    from app.integration.visibility_quality import _host, _url
+
+    if (observation.get("target_resolution") != "UNRESOLVED" or
+            observation.get("status") != "MEASURED" or exa.get("status") != "MEASURED" or
+            exa.get("platform_id") != "exa" or exa.get("query_id") != observation.get("query_id") or
+            identity.get("status") != "VERIFIED" or not exa.get("provider_request_id")):
+        return observation
+    target_name, address = identity.get("business_name"), identity.get("address")
+    locality = str(identity.get("location") or "").split(",")[0]
+    wanted = _address_phrase(address)
+    if (not locality or not re.match(r"^\d+\b", wanted)
+            or not re.search(r"\b\d{5}(?: \d{4})?\b", wanted)):
+        return observation
+    row = deepcopy(observation)
+    entries = [e for e in row.get("recommendation_entries") or [] if _same_name(e.get("name"), target_name)]
+    if len(entries) != 1 or entries[0].get("is_target") is not None:
+        return observation
+    entry = entries[0]
+    for citation in row.get("citation_evidence") or []:
+        url = _url(citation.get("url")).rstrip("/")
+        if (citation.get("id") not in (entry.get("evidence_ids") or [])
+                or not url.startswith("https://") or _host(url) == _host(identity.get("website"))):
+            continue
+        rows = [r for r in exa.get("results") or [] if _url(r.get("url")).rstrip("/") == url]
+        if len(rows) != 1:
+            continue
+        listing = rows[0]
+        snippet = listing.get("snippet")
+        title = listing.get("title")
+        if (not isinstance(snippet, str) or not snippet or not isinstance(title, str)
+                or not _entity_heading(title, target_name) or not _occurrences(locality, snippet)
+                or listing.get("is_target") is not False or not listing.get("source_id")
+                or not _occurrences(locality, wanted) or
+                not (observed_address := _source_address_excerpt(snippet, wanted))):
+            continue
+        binding = {"query_id": observation["query_id"], "openai_source_id": observation["source_id"],
+                   "exa_source_id": exa["source_id"], "exa_result_id": listing["source_id"],
+                   "provider_request_id": exa["provider_request_id"], "citation_id": citation["id"],
+                   "listing_url": url}
+        ident = "outreach-entity-proof:" + hashlib.sha256(
+            json.dumps([job_key, EXA_IDENTITY_VERIFICATION, binding], sort_keys=True).encode()).hexdigest()[:32]
+        proof = {
+            "id": ident, "url": listing["url"], "observed_name": target_name, "name_evidence": title,
+            "observed_address": address, "address_evidence": observed_address, "observed_locality": locality,
+            "official_website": None, "captured_at": exa["measured_at"],
+            "content_sha256": hashlib.sha256(snippet.encode()).hexdigest(),
+            "source_observation_id": row["source_id"], "citation_id": citation["id"],
+            "verification": EXA_IDENTITY_VERIFICATION, "content_scope": "ARCHIVED_EXA_RESULT_SNIPPET",
+            "exa_observation_id": exa["source_id"], "exa_result_id": listing["source_id"],
+            "exa_request_id": exa["provider_request_id"],
+        }
+        saved = {"record_id": ident, "binding": binding, "evidence": proof}
+        if store.get_record(ident) is None:
+            store.append("outreach_entity_proof", saved)
+        if store.get_record(ident) != saved:
+            raise ValueError("Archived Exa corroboration is not bound to the same saved result")
+        entry["is_target"] = True
+        entry["identity_resolution"] = {"basis": "CORROBORATED_THIRD_PARTY_ENTITY", "evidence_ids": [ident]}
+        row.update(target_appeared=True, target_recommended=True, target_resolution="VERIFIED_PRESENT",
+                   target_position=entry["position"], mentions=_occurrences(target_name, entry.get("name")),
+                   mention_scope="verified_ranked_entry_name_only", identity_evidence=[proof], reason=None)
+        return row
+    return observation
