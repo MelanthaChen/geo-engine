@@ -27,6 +27,15 @@ class ChatGPTProvider:
             include=["web_search_call.action.sources"],
         )
 
+    def run_business_semantic_stage(self, *, system_prompt, evidence_input, model, max_tokens):
+        """One typed JSON response; the semantic stage owns durable accounting."""
+        return self.client.with_options(max_retries=0, timeout=45).chat.completions.create(
+            model=model, reasoning_effort="none", temperature=0,
+            messages=[{"role": "system", "content": system_prompt},
+                      {"role": "user", "content": evidence_input}],
+            response_format={"type": "json_object"}, max_completion_tokens=max_tokens, n=1,
+        )
+
     def generate_text(
         self,
         *,

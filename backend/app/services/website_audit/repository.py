@@ -22,6 +22,7 @@ def create_audit_record(
     pages: list[PageExtract],
     recommendations: list[AuditRecommendation],
     crawl_coverage: CrawlCoverage,
+    error_message: str | None = None,
 ) -> WebsiteAudit:
     now = datetime.now(timezone.utc)
     unique_pages = [
@@ -51,6 +52,7 @@ def create_audit_record(
         property_id=property_id,
         base_url=base_url,
         status=audit_status,
+        error_message=error_message,
         brand_summary=brand_understanding.brand_summary,
         product_summary=brand_understanding.product_summary,
         target_audience=brand_understanding.target_audience,

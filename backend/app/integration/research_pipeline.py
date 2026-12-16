@@ -416,14 +416,19 @@ def _business_consent(profile):
     }
 
 
-def _business_research_result(adapter, imported, profile, source_version, audit, job_key, store, discovery):
+def _business_research_result(adapter, imported, profile, source_version, audit, job_key, store, discovery,
+                              *, report_version, automatic_authorized=False):
     from app.experiment.token_usage_profiler import active_outreach_budget
-    from app.integration.visibility_quality import REPORT_VERSION, measure_report_visibility
+    from app.integration.visibility_quality import BUSINESS_REPORT_VERSION, measure_report_visibility
 
     bound = _business_consent(profile)
     if not all(bound.values()) or not str(bound["scope_website"]).startswith("https://"):
         raise ResearchPipelineBlocked("Business research requires a complete exact consent binding")
-    report = measure_report_visibility(discovery, budget=active_outreach_budget(), store=store, job_key=job_key)
+    report = measure_report_visibility(discovery, budget=active_outreach_budget(), store=store, job_key=job_key,
+                                       automatic_authorized=automatic_authorized)
+    if report_version == BUSINESS_REPORT_VERSION and report.get("research_progress", {}).get("unsettled_provider"):
+        return {"status": "BLOCKED_CONFIGURATION",
+                "error": "A provider request is unresolved; reconcile its persisted stage before resuming."}
     result = adapter.export_research_result(
         profile={**imported, "source_profile_version": source_version},
         audit_reference={
@@ -437,7 +442,7 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
         },
         strategies={}, question_set_reference=None, baseline_reference=None,
         research_details={
-            "report_version": REPORT_VERSION,
+            "report_version": report_version,
             "record_id": f"research-result:{imported['source_profile_id']}:{source_version}",
             "consent_evidence": bound, "audit_id": audit.id,
             "site": bound["scope_website"],
@@ -462,6 +467,7 @@ def run_owner_research_pipeline(
     resume_incomplete: bool = False,
     report_version: str | None = None,
     discovery_evidence: dict[str, Any] | None = None,
+    automatic_authorized: bool = False,
 ) -> dict[str, Any]:
     """Run real model research against an existing, consented Audit opportunity.
 
@@ -490,18 +496,20 @@ def run_owner_research_pipeline(
         raise ResearchPipelineBlocked("consented profile does not map to its handed-off GEO property")
     source_id = imported["source_profile_id"]
     source_version = imported["source_profile_version"]
-    from app.integration.visibility_quality import REPORT_VERSION
-    if report_version not in {None, REPORT_VERSION}:
+    from app.integration.visibility_quality import BUSINESS_REPORT_VERSION, REPORT_VERSION
+    if report_version not in {None, REPORT_VERSION, BUSINESS_REPORT_VERSION}:
         raise ResearchPipelineBlocked("Unsupported business research version")
-    if report_version == REPORT_VERSION:
+    if report_version == BUSINESS_REPORT_VERSION and not automatic_authorized:
+        raise ResearchPipelineBlocked("Business v3 requires trusted durable admission")
+    if report_version is not None:
         invitation_id = str(profile.get("invitation_id") or "")
-        if (not invitation_id or job_key != f"outreach-v2:{invitation_id}:{REPORT_VERSION}"
-                or not durable_store or profile.get("report_version") != REPORT_VERSION):
+        if (not invitation_id or job_key != f"outreach-v2:{invitation_id}:{report_version}"
+                or not durable_store or profile.get("report_version") != report_version):
             raise ResearchPipelineBlocked("Business research requires the exact versioned durable invitation job")
-        source_version = source_version.removesuffix(f":{REPORT_VERSION}") + f":{REPORT_VERSION}"
-    existing = _find_result_for_profile(adapter.store,source_id,source_version)
-    if existing and report_version == REPORT_VERSION:
-        if existing.get("report_version") != REPORT_VERSION:
+        source_version = source_version.removesuffix(f":{report_version}") + f":{report_version}"
+    existing = _find_result_for_profile(adapter.store, source_id, source_version)
+    if existing and report_version is not None:
+        if existing.get("report_version") != report_version:
             raise ResearchPipelineBlocked("Persisted result does not match the requested business research version")
         if existing.get("consent_evidence") != _business_consent(profile):
             raise ResearchPipelineBlocked("Persisted business report does not match the active consent binding")
@@ -528,10 +536,10 @@ def run_owner_research_pipeline(
     )
     if audit is None:
         raise ResearchPipelineBlocked("the specified completed Audit does not belong to this handed-off Property")
-    if report_version == REPORT_VERSION:
+    if report_version is not None:
         return _business_research_result(
             adapter, imported, profile, source_version, audit, job_key, durable_store,
-            discovery_evidence or {},
+            discovery_evidence or {}, report_version=report_version, automatic_authorized=automatic_authorized,
         )
     opportunity = next((item for item in audit.recommendations if item.id == opportunity_id), None)
     if opportunity is None:

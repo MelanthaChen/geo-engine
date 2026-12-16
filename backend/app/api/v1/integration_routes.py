@@ -204,6 +204,23 @@ def create_outreach_job(profile: dict, authorization: str | None = Header(defaul
         raise HTTPException(status_code=422,detail=str(exc)) from exc
 
 
+@router.post("/outreach-business-jobs")
+def create_business_outreach_job(
+    profile: dict,
+    authorization: str | None = Header(default=None),
+    idempotency_key: str = Header(alias="Idempotency-Key"),
+):
+    if not _authorized(authorization):
+        raise HTTPException(status_code=401, detail="authenticated service token required")
+    from app.integration.durable_outreach import submit_business
+
+    try:
+        with SessionLocal() as db:
+            return submit_business(db, idempotency_key, profile)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("/outreach-versioned-jobs")
 def create_versioned_outreach_job(
     binding: dict,

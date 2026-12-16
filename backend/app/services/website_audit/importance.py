@@ -165,7 +165,7 @@ def rank_page(
         "methodology_evidence": min(methodology_count * 2, 10),
         "comparison_content": 6 if comparison else 0,
         "canonical_quality": 5 if canonical_valid else 0,
-        "usable_extraction": 5 if page.extraction_method in {"http", "browser"} else 0,
+        "usable_extraction": 5 if page.extraction_method in {"http", "http_main", "browser"} else 0,
         "unique_content": 8 if not page.is_duplicate else 0,
         "thin_content_penalty": -35 if page.word_count < 40 else (-15 if page.word_count < 100 else 0),
         "utility_page_penalty": -40 if utility else 0,
@@ -223,7 +223,7 @@ def is_analyzable_unique_page(page: PageExtract) -> bool:
         and 200 <= page.status_code < 300
         and page.body_text
         and not page.is_duplicate
-        and page.extraction_method in {"http", "browser"}
+        and page.extraction_method in {"http", "http_main", "browser"}
     )
 
 

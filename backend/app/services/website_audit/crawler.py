@@ -16,6 +16,7 @@ class CrawlResponse:
     content_type: str | None = None
     html_accepted: bool = False
     requested_url: str | None = None
+    captured_at: str | None = None
 
 
 @dataclass
@@ -50,6 +51,8 @@ class CrawlResult:
     homepage_url: str = ""
     homepage_links: set[str] = field(default_factory=set)
     sitemap_urls: set[str] = field(default_factory=set)
+    diagnostics: dict[str, int] = field(default_factory=dict)
+    rejected: list[CrawlResponse] = field(default_factory=list)
 
 
 def crawl_website(

@@ -180,8 +180,9 @@ def measure_grounded(queries, identity, *, budget, store, job_key, provider_gett
                 return observations, "Saved grounded response does not match its query plan."
             observations.append(saved)
             try:
-                if budget.grounded_model_pending(sequence, query["id"]):
-                    budget.settle_grounded_model(sequence, query["id"], saved)
+                reservation = saved.get("reservation_sequence", sequence)
+                if budget.grounded_model_pending(reservation, query["id"]):
+                    budget.settle_grounded_model(reservation, query["id"], saved)
             except ProviderBudgetBlocked:
                 return observations, "A saved response exists, but provider usage could not be reconciled."
             continue
@@ -206,7 +207,7 @@ def measure_grounded(queries, identity, *, budget, store, job_key, provider_gett
         observation = parse_response(response, query=query, identity=identity, source_id=source_id)
         usage = _get(response, "usage")
         observation.update(
-            record_id=source_id,
+            record_id=source_id, reservation_sequence=reserved,
             provider_usage={"input_tokens": _get(usage, "input_tokens"), "output_tokens": _get(usage, "output_tokens")},
         )
         store.append("outreach_grounded_observation", observation)

@@ -1,0 +1,75 @@
+from copy import deepcopy
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app.integration.durable_outreach import (
+    get_job, metadata, submit, submit_business, submit_versioned, update,
+)
+
+
+def profile(invitation="inv-a"):
+    site = "https://harbor.example/"
+    recipient = "owner@harbor.example"
+    return {
+        "profile_id": "candidate-" + invitation, "profile_version": invitation,
+        "profile_type": "business_company", "invitation_id": invitation,
+        "invitation_recipient": recipient, "report_version": "business-v3",
+        "identity": {"name": "Harbor Hotel", "website": site},
+        "consent": {
+            "status": "VERIFIED", "consent_id": "consent-" + invitation, "version": "v1",
+            "research_scope": "public_website_analysis", "submission_id": "response-" + invitation,
+            "scope_website": site, "research_interest": "YES", "research_authorization": "YES",
+            "representative_email": recipient,
+            "verified_identity": {"provider": "GOOGLE_FORMS_VERIFIED", "email": recipient, "response_id": "r1"},
+        },
+    }
+
+
+@pytest.fixture
+def db(monkeypatch):
+    monkeypatch.setenv("GEO_OUTREACH_RESEARCH_ENABLED", "true")
+    monkeypatch.setenv("GEO_OUTREACH_BUSINESS_DAILY_RUNS", "1")
+    monkeypatch.delenv("GEO_OUTREACH_VISIBILITY_JOB_KEY", raising=False)
+    engine = create_engine("sqlite:///:memory:")
+    metadata.create_all(engine)
+    with Session(engine) as session:
+        yield session
+
+
+def test_future_invitation_is_the_only_routine_job_and_replay_does_not_use_slot(db):
+    key = "outreach-v2:inv-a:business-v3"
+    body = profile()
+    job = submit_business(db, key, body)
+    assert job["job_id"] == key and job["status"] == "QUEUED"
+    assert get_job(db, "outreach-v2:inv-a") is None
+    assert submit_business(db, key, body) == job
+    spoofed = deepcopy(body)
+    spoofed["official_domain"] = "https://other.example"
+    with pytest.raises(ValueError, match="exact public HTTPS"):
+        submit_business(db, key, spoofed)
+    with pytest.raises(ValueError, match="daily"):
+        submit_business(db, "outreach-v2:inv-b:business-v3", profile("inv-b"))
+
+
+def test_controlled_version_reuses_legacy_checkpoint_without_mutating_it(db):
+    body = profile()
+    legacy = dict(body)
+    del legacy["report_version"]
+    original = "outreach-v2:inv-a"
+    submit(db, original, legacy)
+    update(db, original, property_id=71, status="COMPLETED")
+    prior = get_job(db, original)
+    key = original + ":business-v3"
+    with pytest.raises(ValueError, match="explicitly versioned"):
+        submit_business(db, key, body)
+    selector = dict(report_version="business-v3", invitation_id=body["invitation_id"],
+                    submission_id=body["consent"]["submission_id"], profile_id=body["profile_id"],
+                    website=body["identity"]["website"])
+    job = submit_versioned(db, key, selector)
+    assert job["job_id"] == key and job["status"] == "QUEUED"
+    assert get_job(db, original) == prior
+    assert submit_versioned(db, key, selector) == job
+    with pytest.raises(ValueError, match="does not match"):
+        submit_versioned(db, key, {**selector, "submission_id":"irrelevant"})

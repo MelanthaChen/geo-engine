@@ -1,11 +1,15 @@
 """Durable service-to-service jobs composing the existing GEO research pipeline."""
 from __future__ import annotations
-import hashlib,json,os
+import hashlib,json,os,re
 from datetime import datetime,timezone,timedelta
 from urllib.parse import urlparse
-from sqlalchemy import MetaData,Table,Column,String,Text,Integer,select,text
+from sqlalchemy import MetaData,Table,Column,String,Text,Integer,func,select,text
 
-from app.integration.discovery_evidence import QUALITY_VERSION, build_discovery_evidence
+from app.integration.discovery_evidence import build_discovery_evidence
+
+QUALITY_VERSION = "business-v2"  # Keep historical version keys stable.
+BUSINESS_V3 = "business-v3"
+BUSINESS_ADMISSION_LOCK = 1967223403
 
 metadata=MetaData()
 job_table=Table('outreach_research_jobs',metadata,
@@ -240,6 +244,85 @@ def _matching_parent(db, parent_key, profile):
     return parent
 
 
+def _v3_base_key(key, profile):
+    invitation = profile.get("invitation_id")
+    if (profile.get("report_version") != BUSINESS_V3
+            or not isinstance(invitation, str)
+            or not re.fullmatch(r"inv-[A-Za-z0-9_-]{1,135}", invitation)):
+        raise ValueError("A consent-bound business-v3 invitation is required")
+    base = "outreach-v2:" + invitation
+    if key != f"{base}:{BUSINESS_V3}" or len(key) > 180:
+        raise ValueError("Business research requires the exact invitation-specific v3 key")
+    return base
+
+
+def _v3_enabled():
+    return os.environ.get("GEO_OUTREACH_RESEARCH_ENABLED", "").strip().lower() == "true"
+
+
+def _validate_v3_profile(key, profile):
+    from app.integration.contracts import normalize_profile_import
+    from app.integration.discovery_evidence import website_origin
+
+    base = _v3_base_key(key, profile)
+    normalized = normalize_profile_import(profile)
+    website = (profile.get("identity") or {}).get("website")
+    details = profile.get("consent") or {}
+    parsed = urlparse(website or "")
+    if (not website_origin(website) or parsed.query or parsed.fragment or parsed.params
+            or details.get("scope_website") != website
+            or normalized.get("official_domain") != str(website or "").rstrip("/")
+            or normalized.get("profile_type") == "owner_controlled_test"
+            or normalized.get("source_profile_version") != profile.get("invitation_id")
+            or profile.get("profile_version") != profile.get("invitation_id")
+            or not authorized_single_job(base, profile, _v3_enabled(), base)):
+        raise ValueError("Current verified invitation identity, authorization and exact public HTTPS scope are required")
+    return base
+
+
+def _admit_v3(db, key, profile, *, mode):
+    base = _validate_v3_profile(key, profile)
+    persisted = {**profile, "_business_admission": mode}
+    payload = encoded(persisted)
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    if db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BUSINESS_ADMISSION_LOCK})
+    try:
+        current = db.execute(select(job_table).where(job_table.c.id == key)).mappings().first()
+        if current:
+            if current["request_hash"] != digest:
+                raise ValueError("This versioned key was already bound to a different profile or admission mode")
+            return public(current)
+        if mode == "routine" and db.scalar(select(job_table.c.id).where(job_table.c.id == base)):
+            raise ValueError("Existing legacy research must be preserved and explicitly versioned")
+        try:
+            cap = int(os.environ.get("GEO_OUTREACH_BUSINESS_DAILY_RUNS", "3"))
+        except ValueError as exc:
+            raise ValueError("The daily business research admission limit is invalid") from exc
+        if not 1 <= cap <= 10:
+            raise ValueError("The daily business research admission limit must be between one and ten")
+        midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        accepted = db.scalar(select(func.count()).select_from(job_table).where(
+            job_table.c.id.endswith(":" + BUSINESS_V3, autoescape=True),
+            job_table.c.created_at >= midnight))
+        if accepted >= cap:
+            raise ValueError("The configured daily business research admission limit has been reached")
+        insert_once(db, job_table, dict(id=key,request_hash=digest,profile=payload,
+            status="QUEUED",created_at=now(),updated_at=now()))
+        return get_job(db, key)
+    finally:
+        # Release the admission lock promptly on read-only replay / rejection.
+        if db.in_transaction():
+            db.rollback()
+
+
+def submit_business(db, key, profile):
+    """Normal consent-bound admission; no legacy job or per-company switch."""
+    if "_business_admission" in profile:
+        raise ValueError("Admission mode is server-controlled")
+    return _admit_v3(db, key, profile, mode="routine")
+
+
 def submit_versioned(db, key, binding):
     """Opt into one new report without accepting replacement identity or consent."""
     required = {"report_version", "invitation_id", "submission_id", "profile_id", "website"}
@@ -248,15 +331,16 @@ def submit_versioned(db, key, binding):
         for name in required
     ):
         raise ValueError("An exact invitation, submission, profile, website and report version are required")
-    parent_key = versioned_job_parent(key, binding)
+    v3 = binding.get("report_version") == BUSINESS_V3
+    parent_key = _v3_base_key(key, binding) if v3 else versioned_job_parent(key, binding)
     if not parent_key or len(key) > 180:
-        raise ValueError("A distinct business-v2 Engine key is required")
-    if not versioned_job_authorized(key):
+        raise ValueError("A distinct, supported versioned Engine key is required")
+    if not v3 and not versioned_job_authorized(key):
         raise ValueError("This exact versioned Engine job is not configured")
     parent = _completed_parent(db, parent_key)
     prior = json.loads(parent["profile"])
     prior_binding = {
-        "report_version": QUALITY_VERSION,
+        "report_version": BUSINESS_V3 if v3 else QUALITY_VERSION,
         "invitation_id": prior.get("invitation_id"),
         "submission_id": (prior.get("consent") or {}).get("submission_id"),
         "profile_id": prior.get("profile_id") or prior.get("source_profile_id"),
@@ -265,24 +349,42 @@ def submit_versioned(db, key, binding):
     if prior_binding != binding:
         raise ValueError("Versioned request does not match its original invitation, consent, and website")
     # Only a selector is added. The original record is read, never updated.
+    if v3:
+        return _admit_v3(db, key, {**prior, "report_version": BUSINESS_V3}, mode="controlled")
     return submit(db, key, {**prior, "report_version": QUALITY_VERSION})
 
 
-def _scoped_audit(db, prop, row, profile):
+def _scoped_audit(db, prop, row, profile, *, v3=False, historical_key=None):
     from app.models.website_audit import WebsiteAudit
     from app.services.website_audit.audit_service import run_website_audit
 
     website = profile["identity"]["website"]
     prior = db.get(WebsiteAudit, row["audit_id"]) if row["audit_id"] else None
-    if (prior and prior.property_id == prop.id
-            and prior.base_url.rstrip("/") == website.rstrip("/")
-            and prior.status in {"completed", "insufficient_analyzable_content"}
-            and all(
-                (page.evidence_json or {}).get("discovery_policy") == "consent-scoped-public-v1"
-                for page in prior.pages
-            )):
-        return prior
-    return run_website_audit(db, prop, authorized_website=website, max_pages=10, sample_pages=10)
+    matched_prior = (prior and prior.property_id == prop.id
+                     and prior.base_url.rstrip("/") == website.rstrip("/")
+                     and prior.status in {"completed", "insufficient_analyzable_content"})
+    if matched_prior:
+        if not v3 and all((page.evidence_json or {}).get("discovery_policy")
+                          in {"consent-scoped-public-v1", "consent-scoped-public-v2"} for page in prior.pages):
+            return prior
+        accepted = [page for page in prior.pages if isinstance(page.status_code, int)
+                    and 200 <= page.status_code < 300 and
+                    ((page.evidence_json or {}).get("content") or {}).get("body_text")]
+        if v3 and accepted and all((page.evidence_json or {}).get("discovery_policy")
+                                  == "consent-scoped-public-v2" for page in accepted):
+            return prior
+    seeds = []
+    if v3 and historical_key:
+        audit_id = db.scalar(select(job_table.c.audit_id).where(job_table.c.id == historical_key))
+        old = db.get(WebsiteAudit, audit_id) if audit_id else None
+        if old and old.property_id == prop.id and old.base_url.rstrip("/") == website.rstrip("/"):
+            for page in old.pages:
+                if not isinstance(page.status_code, int) or not 200 <= page.status_code < 300:
+                    continue
+                discovered = ((page.evidence_json or {}).get("links") or {}).get("internal_urls")
+                seeds.extend([page.url] + (discovered[:30] if isinstance(discovered, list) else []))
+    kwargs = {"authorized_seed_urls": tuple(v for v in seeds[:60] if isinstance(v, str))} if v3 else {}
+    return run_website_audit(db, prop, authorized_website=website, max_pages=10, sample_pages=10, **kwargs)
 
 
 def submit(db,key,profile):
@@ -341,6 +443,62 @@ def advance(db,key):
             allowed_key=key if '*' in allowed_keys else next(iter(allowed_keys)) if len(allowed_keys)==1 else ''
             enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
             profile=json.loads(row['profile'])
+            if profile.get("report_version") == BUSINESS_V3:
+                try:
+                    base = _validate_v3_profile(key, profile)
+                    mode = profile.get("_business_admission")
+                    if mode not in {"routine", "controlled"}:
+                        raise ValueError("Missing durable business admission")
+                    parent = _completed_parent(db, base) if mode == "controlled" else None
+                    if parent:
+                        previous = json.loads(parent["profile"])
+                        requested = {k:v for k,v in profile.items() if k not in {"_business_admission", "report_version"}}
+                        if encoded(requested) != encoded(previous):
+                            raise ValueError("The controlled research binding no longer matches the original job")
+                except ValueError as exc:
+                    update(db, key, status="BLOCKED_CONFIGURATION", error=str(exc)[:350])
+                    return get_job(db, key)
+                store = DurableStore(db)
+                property_id = parent["property_id"] if parent else row["property_id"]
+                if not property_id:
+                    site_lock = int.from_bytes(hashlib.sha256(
+                        ("geo-business-site:" + profile["identity"]["website"].rstrip("/")).encode()
+                    ).digest()[:8], "big", signed=True)
+                    guard.execute(text("SELECT pg_advisory_lock(:key)"), {"key": site_lock})
+                    try:
+                        safe_profile = {k:v for k,v in profile.items() if k != "_business_admission"}
+                        imported = GeoResearchIntegrationAdapter(db, ".unused", store=store).import_profile(safe_profile)
+                        property_id = imported["property_id"]
+                    finally:
+                        guard.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": site_lock})
+                prop = db.get(Property, property_id)
+                if not prop:
+                    raise ResearchPipelineBlocked("The consent-bound property is unavailable")
+                update(db, key, status="RUNNING", property_id=property_id, error=None)
+                audit = _scoped_audit(db, prop, row, profile, v3=True,
+                                      historical_key=f"{base}:{QUALITY_VERSION}" if parent else None)
+                update(db, key, audit_id=audit.id)
+                evidence = build_discovery_evidence(profile, audit.pages, crawl_note=audit.error_message)
+                from app.experiment.token_usage_profiler import OutreachProviderBudget
+                with OutreachProviderBudget(store, key):
+                    outcome = run_owner_research_pipeline(
+                        db, profile={**profile, "property_id": property_id}, store_root=".unused",
+                        job_key=key, durable_store=store, audit_id=audit.id, opportunity_id=None,
+                        resume_incomplete=True, discovery_evidence=evidence,
+                        report_version=BUSINESS_V3, automatic_authorized=True,
+                    )
+                phase = outcome.get("status")
+                if phase == "COMPLETED":
+                    result = outcome.get("result")
+                    if not isinstance(result, dict) or result.get("report_version") != BUSINESS_V3:
+                        raise ResearchPipelineBlocked("The persisted result does not match the v3 business job")
+                    update(db, key, status="COMPLETED", result=encoded(result), error=None)
+                elif phase in {"BLOCKED_CONFIGURATION", "RETRY_PENDING"}:
+                    update(db, key, status=phase, error=str(outcome.get("error") or
+                           "Research paused; existing checkpoints were preserved")[:350])
+                else:
+                    raise ResearchPipelineBlocked("Unexpected v3 result state; existing checkpoints were preserved")
+                return get_job(db, key)
             parent_key = versioned_job_parent(key, profile)
             if parent_key and not (enabled and versioned_job_authorized(key)
                                    and authorized_single_job(parent_key, profile, enabled, parent_key)):

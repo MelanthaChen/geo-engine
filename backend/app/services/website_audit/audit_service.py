@@ -32,12 +32,16 @@ def run_website_audit(
     candidate_pages: int | None = None,
     sample_pages: int | None = None,
     authorized_website: str | None = None,
+    authorized_seed_urls: tuple[str, ...] = (),
 ) -> WebsiteAudit:
     if authorized_website is not None:
         from app.services.website_audit.public_site_crawl import crawl_scoped_website
+        from app.services.website_audit.business_content import extract_scoped_pages
 
         base_url = normalize_base_url(authorized_website)
-        crawl_result = crawl_scoped_website(authorized_website, page_limit=max_pages or 10)
+        crawl_result = crawl_scoped_website(authorized_website, page_limit=max_pages or 10,
+                                             seed_urls=authorized_seed_urls)
+        candidate_pages = extract_scoped_pages([*crawl_result.responses, *crawl_result.rejected])
     else:
         base_url = normalize_base_url(property_record.domain)
         crawl_result = crawl_website(
@@ -46,30 +50,18 @@ def run_website_audit(
             candidate_pages=candidate_pages or settings.WEBSITE_AUDIT_CANDIDATE_PAGES,
             sample_pages=sample_pages or settings.WEBSITE_AUDIT_SAMPLE_PAGES,
         )
-    candidate_pages = extract_audit_pages(
-        crawl_result.responses,
-        browser_enabled=(
-            False if authorized_website is not None else
-            settings.WEBSITE_AUDIT_BROWSER_FALLBACK_ENABLED
-            if browser_fallback_enabled is None
-            else browser_fallback_enabled
-        ),
-        browser_timeout_ms=settings.WEBSITE_AUDIT_BROWSER_TIMEOUT_MS,
-        browser_concurrency=settings.WEBSITE_AUDIT_BROWSER_CONCURRENCY,
-        browser_fallback_limit=settings.WEBSITE_AUDIT_BROWSER_FALLBACK_LIMIT,
-        shared_shell_browser_limit=sample_pages or settings.WEBSITE_AUDIT_SAMPLE_PAGES,
-    )
-    if authorized_website is not None:
-        from bs4 import BeautifulSoup
-        from app.integration.discovery_evidence import business_facts
-        from app.services.website_audit.evidence import json_ld_payloads
-
-        html_by_url = {response.url: response.html for response in crawl_result.responses}
-        for page in candidate_pages:
-            if page.body_text and page.url in html_by_url:
-                payloads = json_ld_payloads(BeautifulSoup(html_by_url[page.url], "html.parser"))
-                page.evidence.setdefault("structured_data", {})["public_business_facts"] = business_facts(payloads)
-                page.evidence["discovery_policy"] = "consent-scoped-public-v1"
+        candidate_pages = extract_audit_pages(
+            crawl_result.responses,
+            browser_enabled=(
+                settings.WEBSITE_AUDIT_BROWSER_FALLBACK_ENABLED
+                if browser_fallback_enabled is None
+                else browser_fallback_enabled
+            ),
+            browser_timeout_ms=settings.WEBSITE_AUDIT_BROWSER_TIMEOUT_MS,
+            browser_concurrency=settings.WEBSITE_AUDIT_BROWSER_CONCURRENCY,
+            browser_fallback_limit=settings.WEBSITE_AUDIT_BROWSER_FALLBACK_LIMIT,
+            shared_shell_browser_limit=sample_pages or settings.WEBSITE_AUDIT_SAMPLE_PAGES,
+        )
     crawl_result.coverage.candidate_extraction_successes = sum(
         page.status_code is not None
         and 200 <= page.status_code < 300
@@ -98,6 +90,20 @@ def run_website_audit(
         and page.body_text
     ]
 
+    crawl_note = None
+    if authorized_website is not None:
+        # Preserve attempted/duplicate/shell status without letting such pages
+        # inflate the downstream evidence count.
+        selected_ids = {id(page) for page in pages}
+        pages.extend(page for page in candidate_pages if id(page) not in selected_ids
+                     and (not page.body_text or page.is_duplicate))
+        if len(evidence_pages) < 2:
+            breakdown = ", ".join(f"{reason.replace('_', ' ')}: {count}"
+                                  for reason, count in sorted(crawl_result.diagnostics.items()))
+            crawl_note = (f"Scoped crawl admitted {len(evidence_pages)} distinct relevant HTML pages "
+                          f"from {crawl_result.coverage.requested_urls} page attempts."
+                          + (f" Capture limits: {breakdown}." if breakdown else ""))
+
     brand_understanding = analyze_brand_understanding(
         pages=evidence_pages,
         property_name=property_record.name,
@@ -124,6 +130,7 @@ def run_website_audit(
         pages=pages,
         recommendations=recommendations,
         crawl_coverage=crawl_result.coverage,
+        error_message=crawl_note,
     )
 
 

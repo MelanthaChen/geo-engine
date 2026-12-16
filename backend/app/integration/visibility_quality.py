@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 REPORT_VERSION = "business-v2"
+BUSINESS_REPORT_VERSION = "business-v3"
 REPORT_SCHEMA = "geo-business-report/v2"
 MAX_QUERIES = 3
 TOP_K = 10
@@ -127,6 +128,9 @@ def _scope_pages(discovery) -> list[dict]:
             "content_sha256": page.get("content_sha256") or page.get("sha256"),
             "captured_at": page.get("captured_at") or page.get("retrieved_at"),
             "text": content[:16_000], "intents": list(page.get("intents") or []),
+            "sections": [dict(section) for section in page.get("sections") or [] if isinstance(section, dict)][:20],
+            "extraction_status": page.get("extraction_status"),
+            "business_facts": [dict(item) for item in page.get("business_facts") or [] if isinstance(item, dict)][:6],
         })
     return pages[:10]
 
@@ -339,7 +343,8 @@ def _competitors(identity, queries, observations) -> list[dict]:
 
 
 def create_report_evidence(discovery: dict, observations: list[dict] | None = None, *,
-                           reason: str | None = None, grounded_reason: str | None = None) -> dict:
+                           reason: str | None = None, grounded_reason: str | None = None,
+                           include_legacy_edits: bool = True) -> dict:
     """Render-ready data; missing observations and unsupported systems stay explicit."""
     from app.integration.grounded_visibility import (
         LABEL as GROUNDED_LABEL, MEASUREMENT as GROUNDED_MEASUREMENT, PLATFORM_ID as GROUNDED_ID,
@@ -411,7 +416,8 @@ def create_report_evidence(discovery: dict, observations: list[dict] | None = No
             })
     competitors = (grounded_competitors(grounded_rows)
                    + _competitors({**identity, "_scoped_pages": pages}, queries, observed_rows))
-    repairs = [repair for page in pages if (repair := _finding_and_edit(identity, page, pages, queries))]
+    repairs = ([repair for page in pages if (repair := _finding_and_edit(identity, page, pages, queries))]
+               if include_legacy_edits else [])
     findings, recommendations = [item[0] for item in repairs], [item[1] for item in repairs]
     for recommendation in recommendations:
         quote = recommendation.get("source_quote")
@@ -446,7 +452,12 @@ def create_report_evidence(discovery: dict, observations: list[dict] | None = No
         issues.append("Two distinct pages need fully supported, implementable edits.")
     return {
         "schema_version": REPORT_SCHEMA, "identity": identity, "queries": queries,
-        "pages": [{key: value for key, value in page.items() if key != "text"} for page in pages],
+        "pages": [{key: value for key, value in page.items() if key not in {"text", "sections", "business_facts"}}
+                  | ({"sections": [{"heading": _clean(item.get("heading"), 160),
+                                     "excerpt": _clean(item.get("text"), 420),
+                                     "evidence_id": item.get("evidence_id")} for item in page["sections"][:8]],
+                      "first_party_structured_facts": page["business_facts"]} if not include_legacy_edits else {})
+                  for page in pages],
         "visibility": {"platforms": platforms, "observations": list(all_observations.values()), "summary": summary},
         "competitors": competitors, "findings": findings, "recommendations": recommendations,
         "owner_questions": gaps,
@@ -480,11 +491,17 @@ def _observation(query, documents, identity, source_id, request_id=None, *, top_
 
 
 def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, provider=None,
-                              grounded_provider=None) -> dict:
+                              grounded_provider=None, automatic_authorized: bool = False) -> dict:
     """Run authorized recommendation and search providers against the same frozen discovery sample."""
     import os
     from app.integration.grounded_visibility import MODEL, measure_grounded
 
+    if automatic_authorized and job_key.endswith(f":{BUSINESS_REPORT_VERSION}"):
+        if not budget or not store or getattr(budget, "job_key", None) != job_key:
+            raise ValueError("No durable provider budget was bound to the authorized business job")
+        from app.integration.semantic_research import run_business_research
+        return run_business_research(discovery, budget=budget, store=store, job_key=job_key,
+                                     provider=provider, grounded_provider=grounded_provider)
     identity = discovery.get("identity") or {}
     if identity.get("status") != "VERIFIED" or len(_scope_pages(discovery)) < 2:
         reason = "First-party identity or page evidence was insufficient."

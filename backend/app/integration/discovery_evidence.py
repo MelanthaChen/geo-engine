@@ -154,8 +154,24 @@ def business_facts(payloads):
         label_url = _safe(value.get("url"), 300)
         address = value.get("address")
         address = address if isinstance(address, Mapping) else {}
+        services = []
+        for key in ("serviceType", "availableService", "makesOffer"):
+            values = value.get(key) or []
+            values = values if isinstance(values, list) else [values]
+            for entry in values[:12]:
+                if isinstance(entry, Mapping):
+                    offered = entry.get("itemOffered") or entry
+                    entry = offered.get("name") or offered.get("serviceType") if isinstance(offered, Mapping) else ""
+                if label := _safe(entry, 100):
+                    services.append(label)
+        features = []
+        amenities = value.get("amenityFeature") or []
+        for feature in amenities[:12] if isinstance(amenities, list) else [amenities]:
+            if isinstance(feature, Mapping) and feature.get("value") is True and (label := _safe(feature.get("name"), 100)):
+                features.append(label)
         facts.append({
-            "name": name, "url": label_url, "types": sorted(kinds.intersection(BUSINESS_TYPES)),
+            "name": name, "description": _safe(value.get("description"), 600),
+            "services": list(dict.fromkeys(services)), "features": list(dict.fromkeys(features)), "url": label_url, "types": sorted(kinds.intersection(BUSINESS_TYPES)),
             "street": _safe(address.get("streetAddress"), 100),
             "locality": _safe(address.get("addressLocality"), 70),
             "region": _safe(address.get("addressRegion"), 70),
@@ -218,7 +234,7 @@ def _loc_agrees(profile_location, site_location):
                 and (len(preferred) < 2 or len(observed) < 2 or preferred[1] == observed[1]))
 
 
-def build_discovery_evidence(profile, pages):
+def build_discovery_evidence(profile, pages, *, crawl_note=None):
     raw = profile.get("identity") or {}
     business_name = _safe(raw.get("name") or profile.get("official_name"), 140)
     website = _safe(raw.get("website") or raw.get("website_url") or profile.get("official_domain"), 500)
@@ -227,7 +243,7 @@ def build_discovery_evidence(profile, pages):
     category_hint = _safe(raw.get("industry") or raw.get("category"), 120)
     result = {"identity": {"business_name": business_name, "website": website, "location": "",
                            "address": "", "status": "NEEDS_REVIEW", "evidence_ids": []},
-              "queries": [], "pages": [], "limitations": []}
+              "queries": [], "pages": [], "limitations": [crawl_note] if crawl_note else []}
     if not origin or not business_name or len(_words(business_name)) < 3:
         result["limitations"].append("The authorized profile lacks a usable business name or HTTPS website.")
         return result
@@ -242,7 +258,7 @@ def build_discovery_evidence(profile, pages):
         canonical = _field(page, "canonical_url") or (snapshot.get("metadata") or {}).get("canonical_url")
         if canonical and website_origin(canonical) != origin:
             continue
-        text = " ".join(str((snapshot.get("content") or {}).get("body_text") or "").split())[:12000]
+        text = str((snapshot.get("content") or {}).get("body_text") or "").strip()[:14000]
         digest = _field(page, "content_sha256")
         page_id = _field(page, "id")
         if not text or not digest or not page_id or digest in seen:
@@ -250,7 +266,7 @@ def build_discovery_evidence(profile, pages):
         title = _safe(_field(page, "page_title"), 180) or ""
         heading_groups = snapshot.get("headings") or {}
         headings = list(dict.fromkeys(_safe(heading, 160)
-                     for level in ("h1", "h2", "h3") for heading in heading_groups.get(level, [])
+                     for level in ("h1", "h2", "h3", "h4", "h5", "h6") for heading in heading_groups.get(level, [])
                      if _safe(heading, 160)))[:20]
         first_party = (snapshot.get("structured_data") or {}).get("public_business_facts") or []
         # An address must belong to the authorized business, not another entity
@@ -267,8 +283,18 @@ def build_discovery_evidence(profile, pages):
         seen.add(digest)
         key = f"website-page:{page_id}"
         labels = " ".join([unquote(urlparse(url).path), title, *headings])
-        eligible.append({"id": key, "url": url, "title": title, "text": text, "headings": headings,
-                         "content_sha256": digest, "captured_at": _date(_field(page, "discovered_at")),
+        sections = [{"heading": _safe(section.get("heading"), 200),
+                     "text": section["text"], "evidence_id": key}
+                    for section in (snapshot.get("sections") or [])[:45]
+                    if isinstance(section, Mapping) and isinstance(section.get("text"), str)
+                    and section["text"] in text]
+        eligible.append({"id": key, "url": url, "title": title, "text": text,
+                         "headings": headings, "sections": sections,
+                         "business_facts": [{**fact, "evidence_id": key,
+                                             "provenance": "first_party_structured_data"} for fact in matching],
+                         "content_sha256": digest,
+                         "captured_at": _date(snapshot.get("captured_at") or _field(page, "discovered_at")),
+                         "extraction_status": snapshot.get("extraction_status") or "LEGACY_CAPTURE",
                          "intents": page_intents(labels)})
         corroborated_name = matching or _has(" ".join([title, *headings]), business_name)
         if corroborated_name:
@@ -392,6 +418,11 @@ def _build_queries(result, eligible, category_hint, name_support, location_suppo
         if detail_witnesses:
             add(text, intent, detail_witnesses)
     if len(queries) < 3:
-        add(f"How do I compare {phrase} near {location}?", "comparison", witnesses)
+        # A concrete need, supported by navigable first-party content, is
+        # preferable to filling a required slot with generic comparison prose.
+        visit = [p["id"] for p in eligible if "location" in p["intents"]
+                 and _page_match(r"parking|public transport|walking distance", p["text"])]
+        if visit:
+            add(f"Which {phrase} near {location} are easy to reach?", "practical access", visit)
     if len(queries) < 3:
         result["limitations"].append("Fewer than three distinct intents were supported by the available first-party evidence.")
