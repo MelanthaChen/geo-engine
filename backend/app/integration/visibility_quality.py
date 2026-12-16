@@ -12,11 +12,12 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
+from app.integration.business_versions import (
+    EXPERIMENT_BUSINESS_VERSIONS, EXPERIMENT_PILOT_VERSION, LEGACY_BUSINESS_VERSION,
+)
+
 REPORT_VERSION = "business-v2"
-BUSINESS_REPORT_VERSION = "business-v3"
-EXPERIMENT_PILOT_VERSION = "business-v3-experiment-v1"
-EXPERIMENT_BUSINESS_VERSION = "business-v3-experiment-v2"
-EXPERIMENT_BUSINESS_VERSIONS = {EXPERIMENT_PILOT_VERSION, EXPERIMENT_BUSINESS_VERSION}
+BUSINESS_REPORT_VERSION = LEGACY_BUSINESS_VERSION
 EXPERIMENT_REPORT_VERSION = EXPERIMENT_PILOT_VERSION
 REPORT_SCHEMA = "geo-business-report/v2"
 MAX_QUERIES = 3

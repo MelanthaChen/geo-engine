@@ -129,3 +129,23 @@ class VisibilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_fresh_authorized_experiment_v3_reaches_trustworthy_semantics():
+    from unittest.mock import patch
+    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION
+    from app.integration.controlled_intervention import _current_revision
+
+    key = "outreach-v2:inv-new-business:" + EXPERIMENT_BUSINESS_VERSION
+    store = Records()
+    budget = OutreachProviderBudget(store, key)
+    budget.authorize_business_v3()
+    discovery = sample()
+    token = {"route": "semantic"}
+    with patch("app.integration.semantic_research.run_business_research", return_value=token) as run:
+        assert measure_report_visibility(discovery, budget=budget, store=store, job_key=key,
+                                         automatic_authorized=True) is token
+        run.assert_called_once_with(discovery, budget=budget, store=store, job_key=key,
+                                    provider=None, grounded_provider=None, trustworthy_adjudication=True)
+    assert _current_revision(key)
+    assert not store.records("outreach_provider_budget")

@@ -119,7 +119,10 @@ def _linked_refs(report, query, observation_ids, target_host):
 
 
 def _current_revision(job_key):
-    return job_key.endswith(":business-v3-experiment-v2")
+    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION
+
+    return any(job_key.endswith(":" + version)
+               for version in (EXPERIMENT_REPAIR_VERSION, EXPERIMENT_BUSINESS_VERSION))
 
 
 def _selectable_edits(report, *, alternates=False):
