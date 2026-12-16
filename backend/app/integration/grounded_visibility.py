@@ -328,6 +328,33 @@ def _listing_snapshot(page_url):
     return None
 
 
+def _entity_heading(value, target):
+    """Exclude roundup/mention headlines; allow ordinary entity descriptors."""
+    first = re.split(r"\s+[|—–]\s+|\s+[-:]\s+", str(value or ""), maxsplit=1)[0].rstrip(":")
+    page, name = (_phrase(item).removeprefix("the ") for item in (first, target))
+    if not name:
+        return False
+    if page == name:
+        return True
+    suffix = page.removeprefix(name + " ") if page.startswith(name + " ") else ""
+    return suffix in {"bed and breakfast", "bed breakfast", "lodging", "inn", "hotel",
+                      "restaurant", "destination listing", "official website"}
+
+
+def _source_address_excerpt(value, canonical):
+    spans = list(re.finditer(r"[^\W_]+", value))
+    digits = canonical.split()[0]
+    maximum = len(canonical.split()) + 4
+    for index, token in enumerate(spans):
+        if token[0].casefold() != digits:
+            continue
+        for end in range(index + 1, min(index + maximum, len(spans))):
+            candidate = value[token.start():spans[end].end()]
+            if _address_phrase(candidate) == canonical:
+                return candidate
+    return None
+
+
 def _verified_entity(citation, snapshot, identity, source_id, proof_id):
     from app.integration.visibility_quality import _host, _url
 
@@ -355,18 +382,16 @@ def _verified_entity(citation, snapshot, identity, source_id, proof_id):
     title = str(snapshot.get("title") or "")
     labels = [str(value) for value in snapshot.get("labels") or [] if isinstance(value, str)]
     main = str(snapshot.get("text") or "")
-    title_match = bool(_occurrences(verified_name, title) or any(_occurrences(verified_name, label) for label in labels))
-    in_address = f" {wanted} " in f" {_address_phrase(main)} "
+    title_match = _entity_heading(title, verified_name) or any(_entity_heading(label, verified_name) for label in labels)
+    observed_address_text = _source_address_excerpt(main, wanted)
     has_geography = bool(_occurrences(locality, main))
     href = next((_url(link) for link in snapshot.get("links") or [] if _host(link) == _host(official)), None)
     structured = [fact for fact in snapshot.get("structured_facts") or [] if isinstance(fact, dict)]
-    exact_structured = any(
-        _same_name(fact.get("name"), verified_name)
-        and f" {wanted} " in f" {_address_phrase(' '.join(str(fact.get(field) or '') for field in ('street','locality','region','postal_code')))} "
-        and _host(fact.get("url")) == _host(official)
-        for fact in structured
-    )
-    if not (title_match and in_address and has_geography and href) and not exact_structured:
+    structured_address = next((address for fact in structured
+        if _same_name(fact.get("name"), verified_name) and _host(fact.get("url")) == _host(official)
+        and (address := " ".join(str(fact.get(field) or '') for field in ('street','locality','region','postal_code')))
+        and _address_phrase(address) == wanted), None)
+    if not (title_match and observed_address_text and has_geography and href) and not structured_address:
         return None
     return {
         "id": proof_id, "url": landing, "observed_name": verified_name, "observed_address": verified_address,
@@ -374,7 +399,8 @@ def _verified_entity(citation, snapshot, identity, source_id, proof_id):
         "content_sha256": hashlib.sha256(main.encode()).hexdigest(),
         "source_observation_id": source_id, "citation_id": citation.get("id"),
         "verification": "INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK",
-        "name_evidence": next((label for label in labels if _occurrences(verified_name, label)), title)[:240],
+        "name_evidence": next((label for label in labels if _entity_heading(label, verified_name)), title)[:240],
+        "address_evidence": observed_address_text or structured_address,
     }
 
 
@@ -453,6 +479,7 @@ def adjudicate_archived_observation(observation, identity, *, store, job_key, sa
             row.update({
                 "target_appeared": True, "target_recommended": True,
                 "target_position": entry["position"], "mentions": _occurrences(target_name, entry.get("name")),
+                "mention_scope": "verified_ranked_entry_name_only",
                 "identity_evidence": matched, "reason": None,
             })
             state = "VERIFIED_PRESENT"
