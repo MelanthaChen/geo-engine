@@ -234,7 +234,7 @@ def _loc_agrees(profile_location, site_location):
                 and (len(preferred) < 2 or len(observed) < 2 or preferred[1] == observed[1]))
 
 
-def build_discovery_evidence(profile, pages, *, crawl_note=None):
+def build_discovery_evidence(profile, pages, *, crawl_note=None, full_capture=False):
     raw = profile.get("identity") or {}
     business_name = _safe(raw.get("name") or profile.get("official_name"), 140)
     website = _safe(raw.get("website") or raw.get("website_url") or profile.get("official_domain"), 500)
@@ -258,7 +258,9 @@ def build_discovery_evidence(profile, pages, *, crawl_note=None):
         canonical = _field(page, "canonical_url") or (snapshot.get("metadata") or {}).get("canonical_url")
         if canonical and website_origin(canonical) != origin:
             continue
-        text = str((snapshot.get("content") or {}).get("body_text") or "").strip()[:14000]
+        text = str((snapshot.get("content") or {}).get("body_text") or "").strip()
+        if not full_capture:
+            text = text[:14000]
         digest = _field(page, "content_sha256")
         page_id = _field(page, "id")
         if not text or not digest or not page_id or digest in seen:
@@ -283,9 +285,10 @@ def build_discovery_evidence(profile, pages, *, crawl_note=None):
         seen.add(digest)
         key = f"website-page:{page_id}"
         labels = " ".join([unquote(urlparse(url).path), title, *headings])
+        captured_sections = snapshot.get("sections") or []
         sections = [{"heading": _safe(section.get("heading"), 200),
                      "text": section["text"], "evidence_id": key}
-                    for section in (snapshot.get("sections") or [])[:45]
+                    for section in (captured_sections if full_capture else captured_sections[:45])
                     if isinstance(section, Mapping) and isinstance(section.get("text"), str)
                     and section["text"] in text]
         eligible.append({"id": key, "url": url, "title": title, "text": text,
@@ -351,8 +354,9 @@ def build_discovery_evidence(profile, pages, *, crawl_note=None):
         page["relevance"] = int(4 * len(page["intents"]) + len(intent_terms & _tokens(" ".join(
             [page["url"], page["title"], *page["headings"]]))))
     # Keep identity witness pages and highest-relevance pages; not every crawl result.
-    result["pages"] = sorted(eligible, key=lambda p: (p["id"] not in identity["evidence_ids"],
-                                                       -p["relevance"], p["url"]))[:10]
+    ordered = sorted(eligible, key=lambda p: (p["id"] not in identity["evidence_ids"],
+                                             -p["relevance"], p["url"]))
+    result["pages"] = ordered if full_capture else ordered[:10]
     kept_ids = {page["id"] for page in result["pages"]}
     identity["evidence_ids"] = [eid for eid in identity["evidence_ids"] if eid in kept_ids]
     for query in result["queries"]:

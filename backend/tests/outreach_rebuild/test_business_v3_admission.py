@@ -206,3 +206,44 @@ def test_refinement_inherits_once_and_only_reserves_missing_stages(db, monkeypat
     assert summary["surfaces"]["exa_contents"]["responses_settled"]==1
     assert summary["surfaces"]["exa_search"]["responses_settled"]==0
     assert summary["surfaces"]["openai_semantic"]["responses_settled"]==6
+
+
+def test_extended_study_cannot_enter_as_routine_or_without_exact_v4(db):
+    revision = "business-v3-experiment-v5"
+    body = profile()
+    key = "outreach-v2:inv-a:" + revision
+    selector = {"report_version": revision, "invitation_id": body["invitation_id"],
+                "submission_id": body["consent"]["submission_id"], "profile_id": body["profile_id"],
+                "website": body["identity"]["website"]}
+    with pytest.raises(ValueError, match="existing authorized"):
+        submit_business(db, key, {**body, "report_version": revision})
+    with pytest.raises(ValueError, match="completed original"):
+        submit_versioned(db, key, selector)
+
+
+def test_extended_study_inherits_every_settled_revision_once_and_bounds_new_work(db, monkeypatch):
+    from app.experiment.token_usage_profiler import OutreachProviderBudget, ProviderBudgetBlocked
+    from app.integration.durable_outreach import DurableStore
+    from app.integration.research_depth import budget_projection
+
+    store = DurableStore(db)
+    legacy = "outreach-v2:inv-a:business-v3"
+    v1, v2, v3, v4, v5 = [legacy + "-experiment-v" + str(n) for n in range(1, 6)]
+    for key, cost in zip((legacy, v1, v2, v3, v4), (1.52, .326, .0007, .001, .0016)):
+        for event in ("reserve", "settle"):
+            row = {"record_id": f"outreach-budget:{key}:model:1:{event}", "job_key": key, "sequence": 1,
+                   "model": "gpt-6-luna", "event": event + "_model", "business_stage": "analysis"}
+            row["worst_case_cost_usd" if event == "reserve" else "actual_cost_usd"] = cost
+            store.append("outreach_provider_budget", row)
+    b = OutreachProviderBudget(store, v5)
+    with pytest.raises(ProviderBudgetBlocked, match="exact earlier analysis"):
+        b.inherit_business_checkpoint(v4, analysis_source_key=v2)
+    b.inherit_business_checkpoint(v4, analysis_source_key=v3, paired_source_key=v2,
+                                  pilot_source_key=v1, legacy_source_key=legacy)
+    b.authorize_business_v3()
+    assert b.committed_and_reserved_cost == pytest.approx(1.8493)
+    p = budget_projection(b)
+    assert p["scope_fits"] and p["optional_live_extra_allocation_usd"] > .2
+    monkeypatch.setenv("GEO_OUTREACH_BUSINESS_V3_BUDGET_USD", "1.85")
+    b.authorize_business_v3()
+    assert not budget_projection(b)["scope_fits"]

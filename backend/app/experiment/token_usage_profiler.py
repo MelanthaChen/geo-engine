@@ -12,7 +12,7 @@ from pathlib import Path
 
 from app.integration.business_versions import (
     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION,
-    LEGACY_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION,
+    LEGACY_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION,
     business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
 )
 
@@ -123,16 +123,62 @@ class OutreachProviderBudget:
         self._business_v3_authorized = True
         self._business_v3_cost_cap = cap
 
+    def _depth_study(self) -> bool:
+        return self.job_key.endswith(":" + EXPERIMENT_DEPTH_VERSION)
+
+    def depth_study_projection(self, *, searches, semantic, samples):
+        """Report conservative remaining holds, not estimates of the final bill."""
+        if (not self._depth_study() or not self._business_v3_authorized or self._inherited_provider_summary is None
+                or type(searches) is not int or not 0 <= searches <= 2 or type(semantic) is not bool
+                or type(samples) is not int or samples not in (0, 4, 8)):
+            raise ProviderBudgetBlocked("Depth study requires an exact authorized, inherited business budget")
+        _, models, _, search, _ = self._load_ledger()
+        unseen_search = max(0, searches - len(search))
+        unseen_analysis = max(0, int(semantic) - sum(r.get("business_stage") == "analysis" for r in models.values()))
+        unseen_samples = max(0, samples - sum(bool(r.get("experiment_sample")) for r in models.values()))
+        pricing = MODEL_TOKEN_PRICING["gpt-6-luna"]
+        def model_hold(output):
+            return (Decimal(self.MAX_INPUT_TOKENS_PER_CALL) * self._decimal(max(pricing["input"], pricing["cache_write"]), "input rate")
+                    + Decimal(output) * self._decimal(pricing["output"], "output rate")) / Decimal(1_000_000)
+        reserve = (unseen_search * self._decimal(self.SEARCH_COST_USD["exa"], "Exa search")
+                   + unseen_analysis * model_hold(2800) + unseen_samples * model_hold(self.MAX_OUTPUT_TOKENS_PER_CALL))
+        current = self._decimal(self.committed_and_reserved_cost, "current hold")
+        cap = self._business_v3_cost_cap
+        projected = current + reserve
+        extra = self._decimal(self.EXPERIMENT_REVISION_GROUNDED_RESERVATION_USD, "grounded hold")
+        return {"accounted_usd": float(current), "remaining_worst_case_hold_usd": float(reserve),
+                "projected_max_usd": float(projected), "configured_ceiling_usd": float(cap),
+                "within_ceiling": projected <= cap, "grounded_reservation_per_query_usd": float(extra),
+                "extra_ceiling_for_one_grounded_query_usd": float(max(Decimal(0), projected + extra - cap)),
+                "extra_ceiling_for_two_grounded_queries_usd": float(max(Decimal(0), projected + 2 * extra - cap)),
+                "authorized_new_grounded_calls": 0}
+
     @property
     def model_call_limit(self) -> int:
+        if self._depth_study():
+            return 9  # One evidence synthesis and at most two independent four-answer studies.
         return (self.MAX_EXPERIMENT_BUSINESS_MODEL_CALLS
                 if is_experiment_business_job(self.job_key) else self.MAX_MODEL_CALLS)
 
     def inherit_business_checkpoint(self, source_key: str, *, legacy_source_key: str | None = None,
-                                    pilot_source_key: str | None = None, paired_source_key: str | None = None):
+                                    pilot_source_key: str | None = None, paired_source_key: str | None = None,
+                                    analysis_source_key: str | None = None):
         """Carry each proven earlier ledger into the original cumulative ceiling."""
         base, _, version = self.job_key.rpartition(":")
         prior_version = business_checkpoint_predecessor(version)
+        if version == EXPERIMENT_DEPTH_VERSION:
+            if (not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
+                    or analysis_source_key != f"{base}:{EXPERIMENT_BUSINESS_VERSION}"):
+                raise ProviderBudgetBlocked("Extended study requires the exact earlier analysis ledger")
+            source = OutreachProviderBudget(self.store, source_key)
+            source.inherit_business_checkpoint(analysis_source_key, legacy_source_key=legacy_source_key,
+                                               pilot_source_key=pilot_source_key, paired_source_key=paired_source_key)
+            if source.has_unsettled_provider():
+                raise ProviderBudgetBlocked("The earlier version has unresolved provider usage")
+            self._inherited_provider_summary = source.public_spending_summary()
+            return
+        if analysis_source_key is not None:
+            raise ProviderBudgetBlocked("The extra ledger is only for an exact extended study")
         if version == EXPERIMENT_REFINEMENT_VERSION:
             if (not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
                     or (paired_source_key is not None and paired_source_key != f"{base}:{EXPERIMENT_REPAIR_VERSION}")
@@ -490,6 +536,10 @@ class OutreachProviderBudget:
         if set(reservations) - set(settlements):
             raise ProviderBudgetBlocked("A previous search has an unresolved billable outcome; recovery search is forbidden")
         sequence = len(reservations) + 1
+        if self._depth_study() and (
+                self._inherited_provider_summary is None or not self._business_v3_authorized
+                or sequence > 2 or visibility_query_id is None or visibility_sequence != sequence):
+            raise ProviderBudgetBlocked("Depth discovery is restricted to two new planned Exa queries")
         if sequence > self.MAX_SEARCH_REQUESTS:
             raise ProviderBudgetBlocked("This durable job has exhausted its three-request exact-job recovery allowance")
         visibility = visibility_query_id is not None
@@ -564,6 +614,12 @@ class OutreachProviderBudget:
         _, existing_reservations, existing_settlements, search_reservations, search_settlements = self._load_ledger()
         if model != "gpt-6-luna":
             raise ProviderBudgetBlocked("Outreach research is restricted to the bounded GPT-6 Luna model path")
+        if self._depth_study() and (
+                not self._business_v3_authorized or self._inherited_provider_summary is None
+                or grounded_query_id is not None or grounded_sequence is not None
+                or (business_stage is not None and business_stage != "analysis")
+                or (business_stage is None and not experiment_sample)):
+            raise ProviderBudgetBlocked("Depth study allows one funded analysis and bounded candidate samples only")
         refinement = self.job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION)
         if refinement and (not self._inherited_provider_summary or grounded_query_id or experiment_sample
                 or business_stage not in {"analysis", "analysis_correction"}):

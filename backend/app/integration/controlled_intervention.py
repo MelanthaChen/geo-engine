@@ -178,7 +178,7 @@ def bind_selected_intervention(report, certificate):
     return True
 
 
-def build_plan(report, audit, *, job_key):
+def build_plan(report, audit, *, job_key, strict=False):
     """Freeze one exact tested edit and its same-query observed comparison corpus."""
     from app.integration.visibility_quality import _host, _url
 
@@ -191,7 +191,7 @@ def build_plan(report, audit, *, job_key):
     observations = [row for row in (report.get("visibility") or {}).get("observations") or []
                     if row.get("status") == "MEASURED" and row.get("source_id") and row.get("measured_at")]
     saved = {_url(page.url): page for page in audit.pages}
-    current = _current_revision(job_key)
+    current = strict or _current_revision(job_key)
     for edit in _selectable_edits(report, alternates=current):
         url = _url(edit.get("page_url"))
         snapshot, page = saved.get(url), pages.get(url)
@@ -333,7 +333,8 @@ def _experiment(service, plan, plan_sha, audit):
     )
 
 
-def run_controlled_intervention(db, report, audit, *, store, job_key, budget, provider=None):
+def run_controlled_intervention(db, report, audit, *, store, job_key, budget, provider=None,
+                                frozen_plan=None, candidate_slot=None):
     """Validate, reserve and persist genuine independent samples; never retry uncertain work."""
     evidence = {"protocol": PROTOCOL, "status": "NOT_RUN", "environment": "controlled_fixed_document_context",
                 "reason": None, "samples": [], "paired_deltas": [], "limitations": [
@@ -342,11 +343,20 @@ def run_controlled_intervention(db, report, audit, *, store, job_key, budget, pr
         "A complete answer with no citations counts as zero citation visibility in this controlled corpus.",
         "Results do not measure public placement, deployment effects, or generalizable causal improvement.",
     ]}
-    plan = build_plan(report, audit, job_key=job_key)
+    if frozen_plan is not None:
+        if (not candidate_slot or frozen_plan.get("job_key") != job_key or frozen_plan.get("audit_id") != audit.id
+                or frozen_plan.get("recommendation_id") != candidate_slot
+                or frozen_plan.get("model") != MODEL or frozen_plan.get("settings") != SETTINGS):
+            raise ProviderBudgetBlocked("The candidate is not part of its exact controlled study.")
+        plan = frozen_plan
+    else:
+        plan = build_plan(report, audit, job_key=job_key)
     if plan is None:
         return {**evidence, "reason": "No validated edit with a uniquely anchored target excerpt and independently verified same-query comparison evidence."}
     plan_sha = _fingerprint(plan)
-    plan_id = "outreach-controlled-plan:" + _hash(job_key)[:24]
+    plan_id = "outreach-controlled-plan:" + _hash(
+        job_key if candidate_slot is None else job_key + ":candidate:" + candidate_slot
+    )[:24]
     saved = {"record_id": plan_id, "plan_sha256": plan_sha, "plan": plan}
     evidence.update(query_id=plan["query_id"], query_text=plan["query_text"], plan_sha256=plan_sha,
                     model=MODEL, settings=plan["settings"], target_url=plan["target_url"],
