@@ -11,6 +11,22 @@ class ChatGPTProvider:
     def __init__(self):
         self.client = OpenAI(api_key=settings.OPENAI_API_KEY)
 
+    def run_grounded_recommendation(self, *, system_prompt, discovery_query, model, max_tokens):
+        """One stateless authorized Responses web request; caller owns durable budget."""
+        return self.client.with_options(max_retries=0, timeout=40).responses.create(
+            model=model,
+            instructions=system_prompt,
+            input=discovery_query,
+            tools=[{"type": "web_search", "external_web_access": True}],
+            tool_choice="required",
+            max_tool_calls=1,
+            max_output_tokens=max_tokens,
+            reasoning={"effort": "none"},
+            service_tier="default",
+            store=False,
+            include=["web_search_call.action.sources"],
+        )
+
     def generate_text(
         self,
         *,

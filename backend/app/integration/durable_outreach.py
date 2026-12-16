@@ -205,19 +205,67 @@ def versioned_job_parent(key, profile):
     return parent_key
 
 
-def versioned_job_authorized(key, allowlist):
-    return allowlist == {key}
+def versioned_job_authorized(key):
+    """Use the same exact permission as billable visibility; never use legacy wildcards."""
+    return bool(key) and os.environ.get("GEO_OUTREACH_VISIBILITY_JOB_KEY", "").strip() == key
 
 
-def _matching_parent(db, parent_key, profile):
+def versioned_measurement_configuration():
+    from app.core.config import settings
+
+    return {
+        "exa_configured": settings.SEARCH_PROVIDER == "exa" and bool((settings.EXA_API_KEY or "").strip()),
+        "openai_web_configured": os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() == "gpt-6-luna"
+                                 and bool((settings.OPENAI_API_KEY or "").strip()),
+    }
+
+
+def _has_versioned_measurement_provider():
+    return any(versioned_measurement_configuration().values())
+
+
+def _completed_parent(db, parent_key):
     parent = db.execute(select(job_table).where(job_table.c.id == parent_key)).mappings().first()
     if not parent or parent["status"] != "COMPLETED" or not parent["property_id"]:
         raise ValueError("Versioned review requires an existing completed original Engine job")
+    return parent
+
+
+def _matching_parent(db, parent_key, profile):
+    parent = _completed_parent(db, parent_key)
     old_profile = json.loads(parent["profile"])
     requested = {name: value for name, value in profile.items() if name != "report_version"}
     if encoded(requested) != encoded(old_profile):
         raise ValueError("Versioned review must reuse the original immutable profile and consent")
     return parent
+
+
+def submit_versioned(db, key, binding):
+    """Opt into one new report without accepting replacement identity or consent."""
+    required = {"report_version", "invitation_id", "submission_id", "profile_id", "website"}
+    if set(binding) != required or any(
+        not isinstance(binding[name], str) or not binding[name].strip() or len(binding[name]) > 500
+        for name in required
+    ):
+        raise ValueError("An exact invitation, submission, profile, website and report version are required")
+    parent_key = versioned_job_parent(key, binding)
+    if not parent_key or len(key) > 180:
+        raise ValueError("A distinct business-v2 Engine key is required")
+    if not versioned_job_authorized(key):
+        raise ValueError("This exact versioned Engine job is not configured")
+    parent = _completed_parent(db, parent_key)
+    prior = json.loads(parent["profile"])
+    prior_binding = {
+        "report_version": QUALITY_VERSION,
+        "invitation_id": prior.get("invitation_id"),
+        "submission_id": (prior.get("consent") or {}).get("submission_id"),
+        "profile_id": prior.get("profile_id") or prior.get("source_profile_id"),
+        "website": (prior.get("identity") or {}).get("website"),
+    }
+    if prior_binding != binding:
+        raise ValueError("Versioned request does not match its original invitation, consent, and website")
+    # Only a selector is added. The original record is read, never updated.
+    return submit(db, key, {**prior, "report_version": QUALITY_VERSION})
 
 
 def _scoped_audit(db, prop, row, profile):
@@ -226,9 +274,10 @@ def _scoped_audit(db, prop, row, profile):
 
     website = profile["identity"]["website"]
     prior = db.get(WebsiteAudit, row["audit_id"]) if row["audit_id"] else None
-    if (prior and prior.status == "completed" and prior.property_id == prop.id
+    if (prior and prior.property_id == prop.id
             and prior.base_url.rstrip("/") == website.rstrip("/")
-            and prior.pages and all(
+            and prior.status in {"completed", "insufficient_analyzable_content"}
+            and all(
                 (page.evidence_json or {}).get("discovery_policy") == "consent-scoped-public-v1"
                 for page in prior.pages
             )):
@@ -242,11 +291,12 @@ def submit(db,key,profile):
     parent_key = versioned_job_parent(key, profile)
     normalize_profile_import(profile)
     if parent_key:
-        allowed = {value.strip() for value in os.environ.get("GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST", "").split(",") if value.strip()}
         enabled = os.environ.get("GEO_OUTREACH_RESEARCH_ENABLED", "").strip().lower() == "true"
-        if not (enabled and versioned_job_authorized(key, allowed)
+        if not (enabled and versioned_job_authorized(key)
                 and authorized_single_job(parent_key, profile, enabled, parent_key)):
             raise ValueError("Versioned research requires enabled execution, exact key approval and intact invitation consent")
+        if not _has_versioned_measurement_provider():
+            raise ValueError("No authorized visibility provider is configured for versioned research")
         _matching_parent(db, parent_key, profile)
     consent=profile.get('consent') or {};url=(profile.get('identity') or {}).get('website','')
     parsed=urlparse(url)
@@ -292,10 +342,14 @@ def advance(db,key):
             enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
             profile=json.loads(row['profile'])
             parent_key = versioned_job_parent(key, profile)
-            if parent_key and not (enabled and versioned_job_authorized(key, allowed_keys)
+            if parent_key and not (enabled and versioned_job_authorized(key)
                                    and authorized_single_job(parent_key, profile, enabled, parent_key)):
                 update(db,key,status='BLOCKED_CONFIGURATION',
                        error='Versioned research requires enabled execution, exact key approval and intact invitation consent')
+                return get_job(db,key)
+            if parent_key and not _has_versioned_measurement_provider():
+                update(db, key, status="BLOCKED_CONFIGURATION",
+                       error="No authorized visibility provider is configured for versioned research")
                 return get_job(db,key)
             if not parent_key and not authorized_single_job(key,profile,enabled,allowed_key):
                 consent=profile.get('consent') or {}

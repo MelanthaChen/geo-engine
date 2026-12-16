@@ -5,8 +5,9 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from app.integration import durable_outreach
 from app.integration.discovery_evidence import build_discovery_evidence, business_facts, prioritize_paths
-from app.integration.durable_outreach import get_job, job_table, metadata, submit, update
+from app.integration.durable_outreach import get_job, job_table, metadata, submit, submit_versioned, update
 from app.services.website_audit import public_site_crawl
 
 
@@ -73,6 +74,25 @@ def test_non_hospitality_queries_follow_supported_service_not_name():
     assert result["identity"]["status"] == "VERIFIED"
     assert any("service brakes" in query["text"] for query in result["queries"])
     assert all("Meridian Garage" not in query["text"] for query in result["queries"])
+
+
+def test_less_common_industry_uses_page_specific_discovery_intents():
+    profile = {"identity": {"name": "Test Bench Labs", "website": "https://calibration.example",
+                             "location": "Milesport, Idaho", "industry": "tool calibration"}}
+    pages = [
+        page(1, "https://calibration.example/", "Test Bench Labs | Tool calibration",
+             "Tool calibration in Milesport, Idaho."),
+        page(2, "https://calibration.example/price-list", "Price list",
+             "Price list and service options."),
+        page(3, "https://calibration.example/schedule", "Schedule service",
+             "Schedule online to request an available appointment."),
+    ]
+    result = build_discovery_evidence(profile, pages)
+    questions = {item["intent"]: item for item in result["queries"]}
+    assert {"pricing", "booking", "local discovery"} <= set(questions)
+    assert "website-page:2" in questions["pricing"]["evidence_ids"]
+    assert "website-page:3" in questions["booking"]["evidence_ids"]
+    assert all("Test Bench Labs" not in item["text"] for item in questions.values())
 
 
 def test_crawl_does_not_request_robots_disallowed_or_other_scope(monkeypatch):
@@ -167,14 +187,32 @@ def test_versioned_admission_preserves_immutable_completed_original(monkeypatch)
         monkeypatch.setenv("GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST", "*")
         with pytest.raises(ValueError, match="exact key"):
             submit(db, key, requested)
-        monkeypatch.setenv("GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST", key)
+        monkeypatch.setenv("GEO_OUTREACH_VISIBILITY_JOB_KEY", key)
+        monkeypatch.setattr(durable_outreach, "_has_versioned_measurement_provider", lambda: False)
+        with pytest.raises(ValueError, match="No authorized visibility provider"):
+            submit(db, key, requested)
+        monkeypatch.setattr(durable_outreach, "_has_versioned_measurement_provider", lambda: True)
         with pytest.raises(ValueError, match="exact invitation"):
             submit(db, original, requested)
         changed = deepcopy(requested)
         changed["consent"]["submission_id"] = "another-submission"
         with pytest.raises(ValueError, match="immutable profile"):
             submit(db, key, changed)
-        assert submit(db, key, requested)["status"] == "QUEUED"
-        assert submit(db, key, requested)["job_id"] == key
+        binding = {"invitation_id": "inv-original", "submission_id": "s1", "profile_id": "test-profile",
+                   "website": site, "report_version": "business-v2"}
+        for field in ("submission_id", "profile_id", "website"):
+            with pytest.raises(ValueError, match="original invitation, consent, and website"):
+                submit_versioned(db, key, {**binding, field: "mismatched-value"})
+        with pytest.raises(ValueError, match="exact invitation"):
+            submit_versioned(db, key, {**binding, "invitation_id": "inv-another"})
+        with pytest.raises(ValueError, match="exact invitation, submission"):
+            submit_versioned(db, key, {**binding, "consent": {"status": "VERIFIED"}})
+        state = submit_versioned(db, key, binding)
+        assert state["status"] == "QUEUED" and state["job_id"] == key
+        assert submit_versioned(db, key, binding) == state
+        assert submit(db, key, requested) == state
         assert get_job(db, original)["result"] == {"historic": True}
         assert len(db.execute(select(job_table)).all()) == 2
+        monkeypatch.setenv("GEO_OUTREACH_VISIBILITY_JOB_KEY", "*")
+        with pytest.raises(ValueError, match="not configured"):
+            submit_versioned(db, key, binding)

@@ -375,7 +375,8 @@ class OutreachProviderBudget:
         })
         self._load_ledger()
 
-    def reserve_model(self, model: str, messages: list[dict], max_output_tokens: int) -> int:
+    def reserve_model(self, model: str, messages: list[dict], max_output_tokens: int, *,
+                      grounded_query_id: str | None = None, grounded_sequence: int | None = None) -> int:
         _, existing_reservations, existing_settlements, search_reservations, search_settlements = self._load_ledger()
         if model != "gpt-6-luna":
             raise ProviderBudgetBlocked("Outreach research is restricted to the bounded GPT-6 Luna model path")
@@ -395,6 +396,22 @@ class OutreachProviderBudget:
             self.MAX_INPUT_TOKENS_PER_CALL / 1_000_000 * max(pricing["input"], pricing["cache_write"])
             + max_output_tokens / 1_000_000 * pricing["output"]
         )
+        if grounded_query_id is not None:
+            exact = os.environ.get("GEO_OUTREACH_VISIBILITY_JOB_KEY", "").strip()
+            if (not grounded_query_id or not self.job_key.startswith("outreach-v2:inv-")
+                    or not self.job_key.endswith(":business-v2") or exact != self.job_key
+                    or os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() != model
+                    or not 1 <= len(existing_reservations) + 1 <= 3
+                    or grounded_sequence != len(existing_reservations) + 1
+                    or any(not record.get("grounded_query_id") or record["grounded_query_id"] == grounded_query_id
+                           for record in existing_reservations.values())):
+                raise ProviderBudgetBlocked("Grounded measurement requires an exact approved versioned job and unspent query")
+            # Reserve a conservative all-in upper allowance. This is not an
+            # invoice estimate: one Luna context-window request, bounded output
+            # and at most one billable web tool invocation.
+            worst = 0.50
+        elif any(record.get("grounded_query_id") for record in existing_reservations.values()):
+            raise ProviderBudgetBlocked("Legacy model requests cannot share the grounded measurement allowance")
         self._ensure_capacity(worst)
         sequence = max(existing_reservations.keys() or [0]) + 1
         self.store.append("outreach_provider_budget", {
@@ -402,6 +419,7 @@ class OutreachProviderBudget:
             "event": "reserve_model", "job_key": self.job_key, "sequence": sequence,
             "model": model, "input_token_limit": self.MAX_INPUT_TOKENS_PER_CALL,
             "output_token_limit": max_output_tokens, "worst_case_cost_usd": worst,
+            **({"grounded_query_id": grounded_query_id} if grounded_query_id is not None else {}),
         })
         self.reservations.append({"sequence": sequence, "input_token_limit": self.MAX_INPUT_TOKENS_PER_CALL,
                                   "output_token_limit": max_output_tokens,
@@ -413,7 +431,7 @@ class OutreachProviderBudget:
             raise ProviderBudgetBlocked("Provider usage or pricing is unavailable; reservation remains charged")
         _, reservations, settlements, _, _ = self._load_ledger()
         reservation = reservations.get(int(sequence))
-        if reservation is None or int(sequence) in settlements:
+        if reservation is None or int(sequence) in settlements or reservation.get("grounded_query_id"):
             raise ProviderBudgetBlocked("Model usage cannot be settled against this job's reservation")
         if model != reservation.get("model") and not model.startswith("gpt-6-luna-"):
             raise ProviderBudgetBlocked("Actual model does not match the reserved model")
@@ -434,6 +452,41 @@ class OutreachProviderBudget:
             "cost_basis": "provider_usage_with_conservative_cache_write_assumption",
         })
         self.settlements[sequence] = {"actual_cost_usd": float(cost)}
+
+    def has_unsettled_grounded_model(self) -> bool:
+        _, reservations, settlements, _, _ = self._load_ledger()
+        return any(record.get("grounded_query_id") and seq not in settlements
+                   for seq, record in reservations.items())
+
+    def grounded_model_pending(self, sequence: int, query_id: str) -> bool:
+        _, reservations, settlements, _, _ = self._load_ledger()
+        if not reservations.get(sequence) or reservations[sequence].get("grounded_query_id") != query_id:
+            raise ProviderBudgetBlocked("Grounded evidence does not match a reserved query")
+        return sequence not in settlements
+
+    def settle_grounded_model(self, sequence, query_id, observation):
+        if not self.grounded_model_pending(sequence, query_id):
+            raise ProviderBudgetBlocked("Grounded query already settled")
+        _, reservations, _, _, _ = self._load_ledger()
+        reservation = reservations[sequence]
+        usage = observation.get("provider_usage") or {}
+        prompt, completion = usage.get("input_tokens"), usage.get("output_tokens")
+        model, tools = observation.get("model"), observation.get("web_tool_calls")
+        if (observation.get("query_id") != query_id or not observation.get("provider_response_id")
+                or not isinstance(model, str) or not (model == "gpt-6-luna" or model.startswith("gpt-6-luna-"))
+                or type(tools) is not int or not 0 <= tools <= 1
+                or type(prompt) is not int or not 0 <= prompt <= 1_050_000
+                or type(completion) is not int or not 0 <= completion <= reservation["output_token_limit"]):
+            raise ProviderBudgetBlocked("Provider usage is incomplete; the full grounded reservation stays charged")
+        self.store.append("outreach_provider_budget", {
+            "record_id": f"outreach-budget:{self.job_key}:model:{sequence}:settle",
+            "event": "settle_model", "job_key": self.job_key, "sequence": sequence,
+            "model": reservation["model"], "prompt_tokens": prompt, "completion_tokens": completion,
+            "grounded_query_id": query_id, "provider_response_id": observation["provider_response_id"],
+            "web_tool_calls": tools, "actual_cost_usd": reservation["worst_case_cost_usd"],
+            "cost_basis": "bounded_conservative_grounded_allowance_not_invoice",
+        })
+        self._load_ledger()
 
     @staticmethod
     def request_fingerprint(model: str, messages: list[dict], purpose: str, parameters=None) -> str:

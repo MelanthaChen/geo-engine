@@ -338,27 +338,45 @@ def _competitors(identity, queries, observations) -> list[dict]:
     return result[:12]
 
 
-def create_report_evidence(discovery: dict, observations: list[dict] | None = None, *, reason: str | None = None) -> dict:
+def create_report_evidence(discovery: dict, observations: list[dict] | None = None, *,
+                           reason: str | None = None, grounded_reason: str | None = None) -> dict:
     """Render-ready data; missing observations and unsupported systems stay explicit."""
+    from app.integration.grounded_visibility import (
+        LABEL as GROUNDED_LABEL, MEASUREMENT as GROUNDED_MEASUREMENT, PLATFORM_ID as GROUNDED_ID,
+        grounded_competitors, unavailable as grounded_unavailable,
+    )
+
     identity = dict(discovery.get("identity") or {})
     queries, pages = _format_queries(discovery), _scope_pages(discovery)
     counts = {query["id"] for query in queries}
-    all_observations = {row["query_id"]: row for row in observations or [] if row.get("query_id") in counts}
-    observed_rows = [row for row in all_observations.values() if row.get("status") == "MEASURED"]
+    all_observations = {(row["platform_id"], row["query_id"]): row for row in observations or []
+                        if row.get("query_id") in counts}
+    observed_rows = [row for row in all_observations.values()
+                     if row.get("status") == "MEASURED" and row["platform_id"] == "exa"]
+    grounded_rows = [row for row in all_observations.values()
+                     if row.get("status") == "MEASURED" and row["platform_id"] == GROUNDED_ID]
     for query in queries:
-        all_observations.setdefault(query["id"], {
+        all_observations.setdefault(("exa", query["id"]), {
             "query_id": query["id"], "platform_id": "exa",
             "status": "UNAVAILABLE", "measurement_type": "search_result_placement",
             "reason": reason or "Outside the controlled measurement scope.",
             "measured_at": None, "top_k": TOP_K, "target_appeared": None, "target_position": None,
             "mentions": None, "recommendations": None, "citations": None, "cited_urls": None, "results": [],
         })
+        all_observations.setdefault((GROUNDED_ID, query["id"]), grounded_unavailable(
+            query, grounded_reason or "Outside the controlled measurement scope."))
     platforms = [{
         "id": "exa", "label": "Exa Search", "measurement_type": "search_result_placement",
         "status": ("UNAVAILABLE" if not observed_rows else "MEASURED"
                    if len(observed_rows) == len(queries) else "PARTIAL"),
         "reason": ("Web result positions only; not consumer AI recommendations or citations."
                    if observed_rows else reason or "No authorized measurement was recorded."),
+    }, {
+        "id": GROUNDED_ID, "label": GROUNDED_LABEL, "measurement_type": GROUNDED_MEASUREMENT,
+        "status": ("UNAVAILABLE" if not grounded_rows else "MEASURED"
+                   if len(grounded_rows) == len(queries) else "PARTIAL"),
+        "reason": (grounded_reason or ("Observed API answers, not the ChatGPT consumer interface."
+                                        if grounded_rows else "No authorized grounded recommendation measurement was recorded.")),
     }, *[{
         "id": key, "label": label, "measurement_type": "consumer_recommendation",
         "status": "UNAVAILABLE", "reason": "No authorized integration in this workflow observes this consumer interface.",
@@ -377,7 +395,22 @@ def create_report_evidence(discovery: dict, observations: list[dict] | None = No
                 "target_result_name_mentions": sum(row.get("target_result_name_mentions") or 0 for row in matched),
                 "recommendations": None, "citations": None,
             })
-    competitors = _competitors({**identity, "_scoped_pages": pages}, queries, observed_rows)
+        grounded = [row for row in grounded_rows if row["query_id"] in group_ids]
+        if grounded:
+            resolved = [row for row in grounded if row.get("target_appeared") is not None]
+            mentions = [row["mentions"] for row in grounded if row.get("mentions") is not None]
+            hits = sum(row.get("target_recommended") is True for row in resolved)
+            summary.append({
+                "platform_id": GROUNDED_ID, "category": " / ".join(group) if group else "All measured queries",
+                "observed_queries": len(grounded), "resolved_target_queries": len(resolved),
+                "target_recommended_queries": hits if resolved else None,
+                "target_recommendation_frequency": hits / len(resolved) if resolved else None,
+                "mentions": sum(mentions) if mentions else None,
+                "recommendations": sum(row["recommendations"] for row in grounded),
+                "citations": sum(row["citations"] for row in grounded),
+            })
+    competitors = (grounded_competitors(grounded_rows)
+                   + _competitors({**identity, "_scoped_pages": pages}, queries, observed_rows))
     repairs = [repair for page in pages if (repair := _finding_and_edit(identity, page, pages, queries))]
     findings, recommendations = [item[0] for item in repairs], [item[1] for item in repairs]
     for recommendation in recommendations:
@@ -388,14 +421,25 @@ def create_report_evidence(discovery: dict, observations: list[dict] | None = No
                     snippets = page.setdefault("exact_quotes", [])
                     if quote not in snippets:
                         snippets.append(quote)
+    measured_queries = {row["query_id"] for row in observed_rows + grounded_rows}
+    for recommendation in recommendations:
+        related = [query for query in queries if query["id"] in measured_queries and
+                   (query["text"] in recommendation["validation"] or
+                    set(query["evidence_ids"]) & set(recommendation["evidence_ids"]))]
+        if related:
+            recommendation["related_query_ids"] = [query["id"] for query in related]
+            recommendation["related_observation_ids"] = [
+                row["source_id"] for row in observed_rows + grounded_rows
+                if row["query_id"] in recommendation["related_query_ids"] and row.get("source_id")
+            ]
     gaps = _owner_questions(identity, pages, queries)
     issues = []
     if identity.get("status") != "VERIFIED" or len(pages) < 2:
         issues.append("Verified first-party identity and multiple relevant pages are required.")
     if len(queries) < MAX_QUERIES or len({(q["category"], q["intent"]) for q in queries}) < 2:
         issues.append("At least three unbranded queries spanning distinct intents are required.")
-    if len(observed_rows) < MAX_QUERIES:
-        issues.append("The bounded search observation set is incomplete.")
+    if len(grounded_rows) < MAX_QUERIES:
+        issues.append("The bounded web-grounded recommendation observation set is incomplete.")
     if not competitors:
         issues.append("No evidence-backed local competitor comparison could be established.")
     if len({recommendation["page_url"] for recommendation in recommendations}) < 2:
@@ -409,7 +453,8 @@ def create_report_evidence(discovery: dict, observations: list[dict] | None = No
         "limitations": [
             "Exa observations establish whether a first-party website URL appeared in a bounded provider result list; result position is not a recommendation rank or Google ranking.",
             "Target-name mentions count only text in same-host results; third-party name matches are not treated as verified references.",
-            "No consumer AI answers, recommendation frequency, citation frequency or cited answer URLs were measured.",
+            "Grounded OpenAI observations describe actual provider API answers for these queries, not the ChatGPT website, Gemini, Google Search or a model-wide recommendation rate."
+            if grounded_rows else "No grounded AI answers or answer-level citations were measured.",
             "The competitor comparison is limited to the evidence shown. No proposed change was implemented and no outcome was measured after an edit.",
             *[str(item) for item in discovery.get("limitations") or []],
         ],
@@ -434,35 +479,63 @@ def _observation(query, documents, identity, source_id, request_id=None, *, top_
     }
 
 
-def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, provider=None) -> dict:
-    """Run one bounded, versioned visibility snapshot with write-before-settle evidence."""
+def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, provider=None,
+                              grounded_provider=None) -> dict:
+    """Run authorized recommendation and search providers against the same frozen discovery sample."""
     import os
+    from app.integration.grounded_visibility import MODEL, measure_grounded
 
     identity = discovery.get("identity") or {}
     if identity.get("status") != "VERIFIED" or len(_scope_pages(discovery)) < 2:
-        return create_report_evidence(discovery, reason="First-party identity or page evidence was insufficient.")
+        reason = "First-party identity or page evidence was insufficient."
+        return create_report_evidence(discovery, reason=reason, grounded_reason=reason)
     queries = _format_queries(discovery)[:MAX_QUERIES]
     if len(queries) < MAX_QUERIES or len({(q["category"], q["intent"]) for q in queries}) < 2:
-        return create_report_evidence(discovery, reason="At least three eligible discovery queries across distinct intents are required before spending.")
+        reason = "At least three eligible discovery queries across distinct intents are required before spending."
+        return create_report_evidence(discovery, reason=reason, grounded_reason=reason)
     if not budget or not store or getattr(budget, "job_key", None) != job_key:
-        return create_report_evidence(discovery, reason="No active durable provider budget was bound to this report version.")
+        reason = "No active durable provider budget was bound to this report version."
+        return create_report_evidence(discovery, reason=reason, grounded_reason=reason)
     if (not job_key.startswith("outreach-v2:inv-") or not job_key.endswith(f":{REPORT_VERSION}")
             or os.environ.get("GEO_OUTREACH_VISIBILITY_JOB_KEY", "").strip() != job_key):
-        return create_report_evidence(discovery, reason="Live Exa measurement for this exact report version was not authorized.")
+        reason = "Live measurement for this exact report version was not authorized."
+        return create_report_evidence(discovery, reason=reason, grounded_reason=reason)
+    grounded, grounded_reason = [], "OpenAI web tool was not explicitly enabled for this controlled run."
+    if os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() == MODEL:
+        if grounded_provider is None:
+            from app.core.config import settings
+            if settings.OPENAI_API_KEY:
+                from app.providers import ProviderManager
+                grounded_provider = ProviderManager.get_provider("chatgpt")
+        if grounded_provider is not None:
+            grounded, grounded_reason = measure_grounded(
+                queries, identity, budget=budget, store=store, job_key=job_key,
+                provider_getter=lambda: grounded_provider,
+            )
+        else:
+            grounded_reason = "Authorized OpenAI project configuration was unavailable."
+    if budget.has_unsettled_grounded_model():
+        exa, exa_reason = [], "An unresolved grounded provider request prevented further paid measurements."
+    else:
+        exa, exa_reason = _measure_exa(queries, identity, budget=budget, store=store, job_key=job_key, provider=provider)
+    return create_report_evidence(discovery, grounded + exa, reason=exa_reason, grounded_reason=grounded_reason)
+
+
+def _measure_exa(queries, identity, *, budget, store, job_key, provider):
     if provider is None:
         from app.core.config import settings
         from app.ge.exa_search_provider import ExaSearchProvider
         if settings.SEARCH_PROVIDER != "exa" or not settings.EXA_API_KEY:
-            return create_report_evidence(discovery, reason="The authorized Exa integration is not configured.")
+            return [], "The authorized Exa integration is not configured."
         provider = ExaSearchProvider()
     if getattr(provider, "provider_id", None) != "exa" or not callable(getattr(provider, "search_placement", None)):
-        return create_report_evidence(discovery, reason="The configured provider cannot return authorized placement observations.")
+        return [], "The configured provider cannot return authorized placement observations."
 
     from app.experiment.token_usage_profiler import ProviderBudgetBlocked
 
     top_k = min(TOP_K, int(getattr(provider, "result_count", TOP_K) or TOP_K))
     if top_k < 1:
-        return create_report_evidence(discovery, reason="The configured Exa result limit is invalid.")
+        return [], "The configured Exa result limit is invalid."
     record_prefix = "outreach-visibility:" + _digest(job_key)[:24]
     plan_id = record_prefix + ":plan"
     # Bind the request array to this exact run across worker retries and reject drift.
@@ -473,7 +546,7 @@ def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, p
         store.append("outreach_visibility_plan", plan)
         previous = store.get_record(plan_id)
     if previous != plan:
-        return create_report_evidence(discovery, reason="The saved measurement plan differs; previous results and budget were preserved.")
+        return [], "The saved Exa measurement plan differs; previous results and budget were preserved."
 
     observations, stop_reason = [], None
     for seq, query in enumerate(queries, 1):
@@ -510,4 +583,4 @@ def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, p
             raise ProviderBudgetBlocked("Visibility observation could not be persisted before settlement")
         budget.settle_search("exa", len(observation["results"]))
         observations.append(observation)
-    return create_report_evidence(discovery, observations, reason=stop_reason)
+    return observations, stop_reason

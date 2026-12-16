@@ -174,11 +174,15 @@ def outreach_capabilities(authorization: str | None = Header(default=None)):
         'brave': bool(settings.BRAVE_SEARCH_API_KEY),
         'google': bool(settings.GOOGLE_SEARCH_API_KEY and settings.GOOGLE_SEARCH_ENGINE_ID),
     }.get(search_provider, False)
+    from app.integration.durable_outreach import versioned_measurement_configuration
+
     model_credentials = bool(settings.OPENAI_API_KEY)
     enabled = os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED', '').lower() == 'true'
     return {
         'contract': 'outreach-durable/v1',
         'durable_jobs': True,
+        'versioned_business_report_submit': True,
+        'versioned_business_report_providers': versioned_measurement_configuration(),
         'research_execution_enabled': enabled,
         'model_provider': 'openai',
         'model_credentials_configured': model_credentials,
@@ -200,6 +204,23 @@ def create_outreach_job(profile: dict, authorization: str | None = Header(defaul
         raise HTTPException(status_code=422,detail=str(exc)) from exc
 
 
+@router.post("/outreach-versioned-jobs")
+def create_versioned_outreach_job(
+    binding: dict,
+    authorization: str | None = Header(default=None),
+    idempotency_key: str = Header(alias="Idempotency-Key"),
+):
+    if not _authorized(authorization):
+        raise HTTPException(status_code=401, detail="authenticated service token required")
+    from app.integration.durable_outreach import submit_versioned
+
+    try:
+        with SessionLocal() as db:
+            return submit_versioned(db, idempotency_key, binding)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.get('/outreach-jobs/{job_key:path}')
 def read_outreach_job(job_key: str, authorization: str | None = Header(default=None)):
     if not _authorized(authorization):
@@ -215,4 +236,8 @@ def advance_outreach_job(job_key: str, authorization: str | None = Header(defaul
     if not _authorized(authorization):
         raise HTTPException(status_code=401,detail='authenticated service token required')
     from app.integration.durable_outreach import advance
-    with SessionLocal() as db:return advance(db,job_key)
+    try:
+        with SessionLocal() as db:
+            return advance(db, job_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="research job not found") from exc

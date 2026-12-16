@@ -374,6 +374,23 @@ def _build_queries(result, eligible, category_hint, name_support, location_suppo
                             if _page_match(pattern, " ".join([p["title"], *p["headings"], p["text"]]))]
         if detail_witnesses:
             add(template.format(location=location), intent, detail_witnesses)
+    # Cover other industries using observable decision criteria, rather than
+    # assigning a hotel/restaurant template or inventing a business feature.
+    topics = (
+        (r"online booking|book online|schedule online|request an appointment online",
+         f"Which {phrase} near {location} can I book or contact online?", "booking"),
+        (r"price list|published rates|rates and packages|pricing and packages|schedule of fees",
+         f"Where can I compare posted prices for {phrase} near {location}?", "pricing"),
+        (r"wheelchair accessible|step free access|accessible entrance",
+         f"Which {phrase} near {location} have clear wheelchair access information?", "accessibility"),
+    )
+    for pattern, text, intent in topics:
+        if len(queries) >= 5:
+            break
+        detail_witnesses = [page["id"] for page in eligible
+                            if _page_match(pattern, " ".join([page["title"], *page["headings"], page["text"]]))]
+        if detail_witnesses:
+            add(text, intent, detail_witnesses)
     if len(queries) < 3:
         add(f"How do I compare {phrase} near {location}?", "comparison", witnesses)
     if len(queries) < 3:
