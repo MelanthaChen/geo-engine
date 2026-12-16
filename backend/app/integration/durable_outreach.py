@@ -9,7 +9,7 @@ from app.integration.business_versions import (
     BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
     EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
     EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, LEGACY_BUSINESS_VERSION,
-    REVIEWED_STUDY_ORDER, allowed_reviewed_sources, business_checkpoint_predecessor,
+    ROUTINE_BUSINESS_VERSION, REVIEWED_STUDY_ORDER, allowed_reviewed_sources, business_checkpoint_predecessor,
 )
 from app.integration.discovery_evidence import build_discovery_evidence
 
@@ -346,6 +346,8 @@ def submit_versioned(db, key, binding):
         for name in required
     ):
         raise ValueError("An exact invitation, submission, profile, website and report version are required")
+    if binding["report_version"] == ROUTINE_BUSINESS_VERSION:
+        raise ValueError("Routine business research only accepts new independent Forms authorization")
     version = binding["report_version"]
     optional = ({"case_budget_ceiling_usd", "source_report_version"} if version == EXPERIMENT_DEPTH_FINAL_VERSION
                 else {"source_report_version"} if version == EXPERIMENT_DEPTH_VERSION else set())
@@ -722,7 +724,11 @@ def advance(db,key):
                                           historical_key=f"{base}:{QUALITY_VERSION}" if parent else None)
                 update(db, key, audit_id=audit.id)
                 evidence = build_discovery_evidence(profile, audit.pages, crawl_note=audit.error_message,
-                                                   full_capture=version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION})
+                                                   full_capture=version in {
+                                                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
+                                                       EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION,
+                                                       EXPERIMENT_GROUNDED_RETRY_VERSION, ROUTINE_BUSINESS_VERSION,
+                                                   })
                 from app.experiment.token_usage_profiler import OutreachProviderBudget
                 with OutreachProviderBudget(store, key) as active_budget:
                     if reviewed_path:

@@ -422,10 +422,10 @@ def collect_competitor_pages(competitors, *, store, job_key, crawler=None):
 
 def run_business_research(discovery, *, budget, store, job_key, provider=None,
                           grounded_provider=None, semantic_provider=None, competitor_crawler=None,
-                          trustworthy_adjudication=False, citation_fetcher=None):
+                          trustworthy_adjudication=False, citation_fetcher=None, routine=False):
     """Run v3 using durable paid stages before rendering any editable content."""
     import os
-    from app.integration.grounded_visibility import MODEL as WEB_MODEL, measure_grounded
+    from app.integration.grounded_visibility import MODEL as WEB_MODEL, PLATFORM_ID as GROUNDED_ID, measure_grounded
     from app.integration.visibility_quality import (
         _format_queries, _scope_pages, _measure_exa, create_report_evidence, MAX_QUERIES,
     )
@@ -463,8 +463,25 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
         "reason": semantic_reason,
     }
     progress["semantic_understanding"] = understanding["status"]
+    first_party_candidates = _format_queries(discovery) if routine else []
     discovery = {**discovery, "queries": queries}
     sample = _format_queries(discovery)[:MAX_QUERIES]
+    expanded, expanded_reason = [], None
+    queried = sample
+    if routine:
+        from app.integration.routine_business import freeze_discovery_plan
+
+        proposed = _format_queries({**discovery, "queries": [*queries, *first_party_candidates]})
+        queried, expanded_reason = freeze_discovery_plan(
+            store=store, job_key=job_key, budget=budget, identity=identity, pages=pages,
+            original=sample, proposed=proposed,
+        )
+        expanded = queried[len(sample):]
+        # Expose precisely the frozen chosen rows, plus original proposed
+        # candidates excluded by depth. Do not let backup rules alter baseline.
+        discover_ids = {q["id"] for q in queries}
+        discovery["queries"] = [*queries, *[q for q in expanded if q["id"] not in discover_ids]]
+        budget.bind_routine_queries(queried)
     exa, grounded, exa_reason, grounded_reason = [], [], None, None
     eligible = (identity.get("status") == "VERIFIED" and len(sample) >= MAX_QUERIES
                 and len({(q["category"], q["intent"]) for q in sample}) >= 2)
@@ -482,35 +499,56 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
             grounded_provider = grounded_provider or semantic_provider
             if grounded_provider or replay_only:
                 grounded, grounded_reason = measure_grounded(
-                    sample, identity, budget=budget, store=store, job_key=job_key,
+                    queried, identity, budget=budget, store=store, job_key=job_key,
                     provider_getter=lambda: grounded_provider, replay_only=replay_only,
                 )
-        exa, exa_reason = _measure_exa(sample, identity, budget=budget, store=store, job_key=job_key,
+        exa, exa_reason = _measure_exa(queried, identity, budget=budget, store=store, job_key=job_key,
                                       provider=provider, replay_only=replay_only)
     if trustworthy_adjudication:
-        from app.integration.grounded_visibility import adjudicate_archived_observation
+        from app.integration.grounded_visibility import adjudicate_archived_observation, adjudicate_with_archived_exa
         grounded = [adjudicate_archived_observation(item, identity, store=store, job_key=job_key,
                    citation_fetcher=citation_fetcher) for item in grounded]
+        if routine:
+            exa_by_query = {item["query_id"]: item for item in exa}
+            grounded = [adjudicate_with_archived_exa(item, exa_by_query.get(item["query_id"], {}), identity,
+                         store=store, job_key=job_key) for item in grounded]
         for item in exa:
             item["target_resolution"] = ("VERIFIED_PRESENT" if item.get("target_appeared") is True else
                                          "VERIFIED_ABSENT" if item.get("target_appeared") is False else "FAILED")
     observations = grounded + exa
-    report = create_report_evidence(discovery, observations, reason=exa_reason,
+    expanded_ids = {q["id"] for q in expanded}
+    baseline = [item for item in observations if item["query_id"] not in expanded_ids]
+    report = create_report_evidence(discovery, baseline, reason=exa_reason,
                                    grounded_reason=grounded_reason, include_legacy_edits=False)
     if trustworthy_adjudication:
         for item in report["visibility"]["observations"]:
             item.setdefault("target_resolution", "UNSAMPLED")
     competed = report["competitors"]
+    expansion_competitors, expansion_pages = [], []
+    if routine and expanded:
+        # Capture independently measured candidates before analysis, with
+        # separately keyed snapshots for the two samples. Never label a
+        # directory or a model's answer as a first-party source.
+        extra = [item for item in observations if item["query_id"] in expanded_ids]
+        expansion_competitors = create_report_evidence(
+            {**discovery, "queries": expanded}, extra, include_legacy_edits=False)["competitors"]
+        if expansion_competitors:
+            expansion_pages = collect_competitor_pages(
+                expansion_competitors, store=store, job_key=job_key + ":expanded", crawler=competitor_crawler,
+            )
     competitor_pages = collect_competitor_pages(competed, store=store, job_key=job_key, crawler=competitor_crawler) if competed else []
+    analysis_competitors, analysis_competitor_pages = competed + expansion_competitors, competitor_pages + expansion_pages
     measured = [item for item in observations if item.get("status") == "MEASURED"]
     progress["visibility"] = "OBSERVED" if measured else "UNAVAILABLE"
     progress["competitor_websites"] = "VERIFIED" if competitor_pages else "UNAVAILABLE"
     analysis_reason = None
     findings, edits, quotes = [], [], {}
-    if ((semantic_provider is not None or replay_only) and measured and compact
-            and (not budget.has_unsettled_provider() or replay_only) and semantic is not None):
+    analysis_id = "outreach-semantic:" + _fingerprint(job_key)[:24] + ":analysis"
+    if ((semantic_provider is not None or replay_only or (routine and store.get_record(analysis_id)))
+            and measured and compact and (not budget.has_unsettled_provider() or replay_only
+            or (routine and store.get_record(analysis_id))) and semantic is not None):
         payload = {
-            **context, "verified_facts": understood["facts"], "frozen_queries": sample,
+            **context, "verified_facts": understood["facts"], "frozen_queries": queried,
             "uncertain_or_conflicting_information": understood["uncertainties"],
             "provider_observations": [
                 {key: row.get(key) for key in ("source_id", "platform_id", "query_id", "measured_at",
@@ -523,8 +561,8 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
                    ]}
                 for row in measured
             ],
-            "competitors": competed[:3], "competitor_page_evidence": [
-                dict(page, excerpt=_text(page.get("excerpt"), 650)) for page in competitor_pages[:4]],
+            "competitors": analysis_competitors[:4 if routine else 3], "competitor_page_evidence": [
+                dict(page, excerpt=_text(page.get("excerpt"), 650)) for page in analysis_competitor_pages[:4]],
 
         }
         # A persisted paid plan is immutable. Replay the legacy prompt exactly where applicable.
@@ -534,7 +572,7 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
         instructions = _ANSWER_INSTRUCTIONS
         if saved.get("prompt_sha256") != _fingerprint([instructions, previous]):
             from app.integration.semantic_refinement import editorial_windows
-            windows = editorial_windows(pages, sample, identity, 37_900 - len(previous.encode()))
+            windows = editorial_windows(pages, queried, identity, 37_900 - len(previous.encode()))
             if windows:
                 payload["destination_sections"] = windows
                 instructions += (
@@ -546,7 +584,9 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
         analysis, analysis_reason = run_stage("analysis", payload, provider=semantic_provider, instructions=instructions,
                                               budget=budget, store=store, job_key=job_key, replay_only=replay_only)
         if analysis:
-            findings, edits, quotes = validate_analysis(analysis, pages, sample, observations, competed, competitor_pages)
+            findings, edits, quotes = validate_analysis(
+                analysis, pages, queried, observations, analysis_competitors, analysis_competitor_pages,
+            )
     else:
         analysis_reason = "Semantic synthesis requires available backed observations and reconciled provider calls."
     for fact in understood["facts"]:
@@ -568,7 +608,12 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
     })
     # Future trial continuations require the exact, independently persisted provider plans
     # as well as the original query-to-first-party validation. Never infer them from rankings.
-    if understanding["status"] == "VALIDATED" and len(sample) == MAX_QUERIES:
+    if routine and eligible:
+        report["frozen_query_validation"] = {
+            "status": "VALIDATED", "method": "validated_first_party_and_provider_plans",
+            "query_ids": [q["id"] for q in sample], "distinct_intents": len({q["intent"].casefold() for q in sample}),
+        }
+    elif understanding["status"] == "VALIDATED" and len(sample) == MAX_QUERIES:
         from app.integration.evidence_recovery import _exact_plans
         try:
             _, planned, ground, search = _exact_plans(store, job_key, identity, report)
@@ -586,14 +631,24 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
     issues = [item for item in report["quality"]["issues"] if item != copy_issue or len(edits) < 2]
     if understanding["status"] != "VALIDATED":
         issues.append("Validated LLM business understanding and distinct discovery queries are incomplete.")
-    competitor_page_ids = {page["id"] for page in competitor_pages}
-    if not competitor_pages:
+    competitor_page_ids = {page["id"] for page in analysis_competitor_pages}
+    if not analysis_competitor_pages:
         issues.append("No measured competitor website evidence could be independently verified.")
     elif not any(competitor_page_ids & set(finding["competitor_evidence_ids"]) for finding in findings):
         issues.append("Substantive GEO findings must use an independently verified competitor page.")
     if budget.has_unsettled_provider() and not replay_only:
         issues.append("A paid provider request is unresolved. Resume from saved evidence without issuing a duplicate request.")
     report["quality"] = {"status": "INCOMPLETE_DRAFT" if issues else "READY_FOR_ADMIN_REVIEW", "issues": issues}
+    if routine:
+        from app.integration.routine_business import discovery_extension
+
+        exa_depth = discovery_extension(expanded, exa, "exa", expanded_reason or exa_reason)
+        grounded_depth = discovery_extension(
+            expanded, grounded, GROUNDED_ID, expanded_reason or grounded_reason,
+        )
+        exa_depth.update(competitors=expansion_competitors, competitor_evidence=expansion_pages)
+        report["deep_study"] = {"protocol": "bounded_business_study/v1", "expanded_discovery": exa_depth}
+        report["final_study"] = {"expanded_grounded": grounded_depth}
     return report
 
 

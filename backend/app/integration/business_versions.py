@@ -15,7 +15,8 @@ EXPERIMENT_BUSINESS_VERSIONS = frozenset({EXPERIMENT_PILOT_VERSION, EXPERIMENT_R
                                           EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
                                           EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION,
                                           EXPERIMENT_GROUNDED_RETRY_VERSION})
-BUSINESS_VERSIONS = frozenset({LEGACY_BUSINESS_VERSION, *EXPERIMENT_BUSINESS_VERSIONS})
+ROUTINE_BUSINESS_VERSION = "business-v3-routine-v1"
+BUSINESS_VERSIONS = frozenset({LEGACY_BUSINESS_VERSION, ROUTINE_BUSINESS_VERSION, *EXPERIMENT_BUSINESS_VERSIONS})
 
 
 def business_checkpoint_predecessor(version: str) -> str | None:
@@ -35,7 +36,7 @@ def business_checkpoint_predecessor(version: str) -> str | None:
 
 def is_experiment_business_job(job_key: str) -> bool:
     return job_key.startswith("outreach-v2:inv-") and any(
-        job_key.endswith(":" + version) for version in EXPERIMENT_BUSINESS_VERSIONS
+        job_key.endswith(":" + version) for version in {ROUTINE_BUSINESS_VERSION, *EXPERIMENT_BUSINESS_VERSIONS}
     )
 
 

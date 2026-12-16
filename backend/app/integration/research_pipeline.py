@@ -553,7 +553,8 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
     from app.integration.business_versions import (
         BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
         EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION,
-        EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, allowed_reviewed_sources, business_checkpoint_predecessor,
+        EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, ROUTINE_BUSINESS_VERSION,
+        allowed_reviewed_sources, business_checkpoint_predecessor,
     )
     from app.integration.visibility_quality import measure_report_visibility
 
@@ -604,6 +605,14 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
                 or not isinstance(payload, dict)):
             raise ResearchPipelineBlocked("Saved experimental input does not match the exact research job.")
         report = deepcopy(payload)
+    elif report_version == ROUTINE_BUSINESS_VERSION:
+        from app.integration.routine_business import run_routine_business_research
+
+        if not automatic_authorized or source_checkpoint is not None:
+            raise ResearchPipelineBlocked("Routine business research requires a new independently authorized admission.")
+        report = run_routine_business_research(
+            discovery, db=adapter.db, audit=audit, store=store, job_key=job_key, budget=budget,
+        )
     elif report_version == EXPERIMENT_GROUNDED_RETRY_VERSION:
         from app.integration.research_final import retry_failed_grounded
 

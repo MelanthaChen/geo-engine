@@ -605,7 +605,7 @@ def _validate_proposal(proposal, context, pages, queries, observations, competit
 
 def select_editorial_candidates(pages, queries, identity, observations, competitor_pages, *, provider,
                                 budget, store, job_key, focus_urls=(), prior_edits=(), correction_diagnostics=None,
-                                preferred_query_ids=()):
+                                preferred_query_ids=(), semantic_stage="analysis"):
     """Return (findings, candidate edits, trace). Never modify the report or rerun an old experiment."""
     payload = build_editorial_context(pages, queries, identity, observations, competitor_pages,
                                       focus_urls=focus_urls, prior_edits=prior_edits,
@@ -616,7 +616,9 @@ def select_editorial_candidates(pages, queries, identity, observations, competit
     if payload["status"] != "ELIGIBLE":
         trace["reason"] = payload["status"]
         return [], [], trace
-    key = "outreach-semantic:" + _fingerprint(job_key)[:24] + ":analysis"
+    if semantic_stage not in {"analysis", "analysis_correction"}:
+        raise ValueError("Unexpected editorial stage")
+    key = "outreach-semantic:" + _fingerprint(job_key)[:24] + ":" + semantic_stage
     instructions = _INSTRUCTIONS + (_CORRECTION_PROMPT if correction_diagnostics is not None else "")
     saved = store.get_record(key + ":plan") or {}
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -634,7 +636,7 @@ def select_editorial_candidates(pages, queries, identity, observations, competit
         trace["reason"] = "Unreconciled provider usage; no new editorial request."
         return [], [], trace
     budget.authorize_business_v3()
-    raw, reason = run_stage("analysis", payload, provider=provider, budget=budget, store=store, job_key=job_key,
+    raw, reason = run_stage(semantic_stage, payload, provider=provider, budget=budget, store=store, job_key=job_key,
                             instructions=instructions)
     if reason or not raw:
         trace["reason"] = reason or "No structured editorial response."

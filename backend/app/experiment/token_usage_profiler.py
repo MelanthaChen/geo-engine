@@ -15,7 +15,7 @@ from app.integration.business_versions import (
     LEGACY_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION,
     EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION,
     EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, REVIEWED_STUDY_ORDER, allowed_reviewed_sources,
-    business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
+    ROUTINE_BUSINESS_VERSION, business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
 )
 
 
@@ -123,6 +123,25 @@ class OutreachProviderBudget:
 
     def _final_study(self) -> bool:
         return self.job_key.endswith(":" + EXPERIMENT_DEPTH_FINAL_VERSION)
+
+    def _routine_business(self) -> bool:
+        return self.job_key.endswith(":" + ROUTINE_BUSINESS_VERSION)
+
+    @property
+    def search_call_limit(self) -> int:
+        return 5 if self._routine_business() else self.MAX_SEARCH_REQUESTS
+
+    def bind_routine_queries(self, queries):
+        if (not self._routine_business() or not self._business_v3_authorized or not 0 <= len(queries) <= 5
+                or any(not isinstance(q, dict) or not isinstance(q.get("id"), str) or not q["id"]
+                       or not isinstance(q.get("text"), str) or not q["text"] for q in queries)
+                or len({q["id"] for q in queries}) != len(queries)):
+            raise ProviderBudgetBlocked("Routine research must bind each distinct frozen discovery question")
+        bound = tuple((q["id"], q["text"]) for q in queries)
+        previous = getattr(self, "_routine_queries", None)
+        if previous is not None and previous != bound:
+            raise ProviderBudgetBlocked("The routine discovery binding changed")
+        self._routine_queries = bound
 
     def _grounded_retry(self) -> bool:
         return self.job_key.endswith(":" + EXPERIMENT_GROUNDED_RETRY_VERSION)
@@ -236,6 +255,8 @@ class OutreachProviderBudget:
 
     @property
     def model_call_limit(self) -> int:
+        if self._routine_business():
+            return 16  # 5 grounded, 3 semantic, and at most 2 independent four-answer comparisons.
         if self._grounded_retry():
             return 1  # One retry for the exact failed and settled query only.
         if self._final_study():
@@ -475,7 +496,7 @@ class OutreachProviderBudget:
                        or not r.get("grounded_retry_of") or r.get("grounded_sequence") != 1
                        for r in model_reservations.values())):
             raise ProviderBudgetBlocked("Retry ledger permits only the one bound failed-query request")
-        if len(search_reservations) > self.MAX_SEARCH_REQUESTS:
+        if len(search_reservations) > self.search_call_limit:
             raise ProviderBudgetBlocked("Provider ledger exceeds the three-request exact-job recovery allowance")
         if set(search_settlements) - set(search_reservations):
             raise ProviderBudgetBlocked("Search settlement has no matching reservation")
@@ -699,16 +720,22 @@ class OutreachProviderBudget:
                 self._inherited_provider_summary is None or not self._business_v3_authorized
                 or sequence > 2 or visibility_query_id is None or visibility_sequence != sequence):
             raise ProviderBudgetBlocked("Depth discovery is restricted to two new planned Exa queries")
-        if sequence > self.MAX_SEARCH_REQUESTS:
+        if sequence > self.search_call_limit:
             raise ProviderBudgetBlocked("This durable job has exhausted its three-request exact-job recovery allowance")
         visibility = visibility_query_id is not None
+        if self._routine_business():
+            plan = getattr(self, "_routine_queries", ())
+            if (not self._business_v3_authorized or type(visibility_sequence) is not int
+                    or not 1 <= visibility_sequence <= len(plan) or visibility_sequence != sequence
+                    or plan[visibility_sequence - 1][0] != visibility_query_id):
+                raise ProviderBudgetBlocked("Routine search must match the exact frozen query and slot")
         if is_experiment_business_job(self.job_key) and not visibility:
             raise ProviderBudgetBlocked("Experimental business retrieval requires a frozen visibility query")
         if visibility:
             revision = is_experiment_business_job(self.job_key)
             slots = {r.get("visibility_sequence", r.get("sequence")) for r in reservations.values()}
             if (not visibility_query_id or type(visibility_sequence) is not int
-                    or not 1 <= visibility_sequence <= self.MAX_SEARCH_REQUESTS
+                    or not 1 <= visibility_sequence <= self.search_call_limit
                     or (not revision and sequence != visibility_sequence)
                     or visibility_sequence in slots or not self._visibility_authorized()
                     or self.has_unsettled_model()
@@ -836,7 +863,7 @@ class OutreachProviderBudget:
             stages = {row.get("business_stage") for row in existing_reservations.values()}
             if (not self._business_v3_authorized or grounded_query_id is not None
                     or (business_stage not in {"understanding", "analysis"}
-                        and not (refinement and business_stage == "analysis_correction" and "analysis" in stages))
+                        and not ((refinement or self._routine_business()) and business_stage == "analysis_correction" and "analysis" in stages))
                     or business_stage in stages
                     or (business_stage == "understanding" and existing_reservations)
                     or (business_stage == "analysis" and "understanding" not in stages
@@ -846,10 +873,17 @@ class OutreachProviderBudget:
             prior_grounded = [row for row in existing_reservations.values() if row.get("grounded_query_id")]
             next_grounded = len(prior_grounded) + 1
             revision = is_experiment_business_job(self.job_key)
+            limit = 5 if self._routine_business() else 3
+            if self._routine_business():
+                plan = getattr(self, "_routine_queries", ())
+                if (type(grounded_sequence) is not int or not 1 <= grounded_sequence <= len(plan)
+                        or len(messages) != 2 or grounded_sequence != next_grounded
+                        or plan[grounded_sequence - 1] != (grounded_query_id, messages[1].get("content"))):
+                    raise ProviderBudgetBlocked("Routine grounding must match the exact frozen query and slot")
             if (not grounded_query_id or not self._visibility_authorized()
                     or os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() != model
-                    or not 1 <= next_grounded <= 3 or type(grounded_sequence) is not int
-                    or not 1 <= grounded_sequence <= 3 or (not revision and grounded_sequence != next_grounded)
+                    or not 1 <= next_grounded <= limit or type(grounded_sequence) is not int
+                    or not 1 <= grounded_sequence <= limit or (not revision and grounded_sequence != next_grounded)
                     or any(row["grounded_query_id"] == grounded_query_id or row.get("grounded_sequence") == grounded_sequence
                            for row in prior_grounded)
                     or any(not row.get("grounded_query_id") and row.get("business_stage") != "understanding"

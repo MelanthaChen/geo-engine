@@ -130,11 +130,11 @@ def _fact_checks(edit, pages):
     return facts
 
 
-def _build_plans(report, discovery, candidates, expanded, *, audit, job_key):
-    from app.integration.business_versions import EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION
+def _build_plans(report, discovery, candidates, expanded, *, audit, job_key, max_candidates=CANDIDATES_MAX):
+    from app.integration.business_versions import EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, ROUTINE_BUSINESS_VERSION
 
     old = report.get("controlled_intervention") or {}
-    may_test_source = job_key.rpartition(":")[2] in {EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}
+    may_test_source = job_key.rpartition(":")[2] in {EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, ROUTINE_BUSINESS_VERSION}
     facts_by_page = {page["id"]: page for page in discovery.get("pages") or []}
     working = deepcopy(report)
     working["competitor_evidence"] = list(report.get("competitor_evidence") or []) + list(expanded.get("competitor_evidence") or [])
@@ -148,7 +148,7 @@ def _build_plans(report, discovery, candidates, expanded, *, audit, job_key):
         edit_id, url = edit.get("id"), _url(edit.get("page_url"))
         reason = None
         if (not edit_id or edit_id in used_ids or not url or url in used_urls
-                or len(plans) >= CANDIDATES_MAX or edit.get("owner_confirmation")):
+                or len(plans) >= max_candidates or edit.get("owner_confirmation")):
             reason = "The edit is ineligible or outside the two-page research allocation."
         else:
             working["recommendations"], working["experimental_candidates"] = [edit], []
@@ -306,9 +306,13 @@ def _summarize(certificate, plan):
             ]}
 
 
-def evaluate_candidates(report, discovery, candidates, expanded_discovery, *, db, audit, store, job_key, budget, provider=None):
+def evaluate_candidates(report, discovery, candidates, expanded_discovery, *, db, audit, store, job_key, budget, provider=None,
+                        max_candidates=CANDIDATES_MAX):
     """Freeze the complete candidate roster, then execute on one model without winner hunting."""
-    plans, skipped = _build_plans(report, discovery, candidates, expanded_discovery, audit=audit, job_key=job_key)
+    if type(max_candidates) is not int or not 0 <= max_candidates <= CANDIDATES_MAX:
+        raise ValueError("The controlled candidate allocation is out of bounds")
+    plans, skipped = _build_plans(report, discovery, candidates, expanded_discovery, audit=audit,
+                                  job_key=job_key, max_candidates=max_candidates)
     ident = "outreach-depth-roster:" + _hash(job_key)[:24]
     roster = {"record_id": ident, "protocol": PROTOCOL, "job_key": job_key,
               "plans": [{"recommendation_id": p["recommendation_id"], "sha256": _fingerprint(p)} for p in plans],
@@ -322,7 +326,7 @@ def evaluate_candidates(report, discovery, candidates, expanded_discovery, *, db
         annotated = _summarize(certificate, plan)
         if certificate["status"] == "COMPLETE":
             record_id = "outreach-depth-score:" + certificate["plan_sha256"]
-            _persist(store, "outreach_depth_score", {"record_id": record_id, "certificate": annotated})
+            _persist(store, "outreach_depth_score", {"record_id": record_id, "certificate": deepcopy(annotated)})
             annotated["evaluation_record_id"] = record_id
         results.append(annotated)
     return results + skipped
