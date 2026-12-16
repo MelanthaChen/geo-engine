@@ -176,7 +176,8 @@ def test_diagnostic_repair_moves_exact_policy_to_relevant_section_without_keywor
         assert "targeted correction" in kwargs["instructions"]
         assert payload["options"][0]["allowed_fact_ids"]
         return {"proposals": [{"option": option["id"], "anchor": "A0", "operation": "insert_after",
-            "facts": [packet["id"]], "copy": policy,
+            "facts": [packet["id"]], "copy": "This hallucinated text must not be copied.",
+            "source_sentences": [{"fact": packet["id"], "index": 0}, {"fact": packet["id"], "index": 1}],
             "measurement_facts": [
                 {"fact": packet["id"], "criterion": "one assistance dog at the west entrance"},
                 {"fact": packet["id"], "criterion": "must remain with their handlers for the entire visit"},
@@ -189,6 +190,7 @@ def test_diagnostic_repair_moves_exact_policy_to_relevant_section_without_keywor
     assert stage.call_count == 1
     assert edits, trace
     assert not edits[0]["controlled_candidate_eligible"]
+    assert edits[0]["proposed_copy"] == policy
     assert edits[0]["source_passages"][0]["page_id"] == "p2"
     assert len(edits[0]["measurement_facts"]) == 2
 
@@ -217,3 +219,67 @@ def test_generic_arrival_destination_draws_from_access_information_without_claim
     assert result["options"][0]["decision_touchpoint"] == "arrival"
     assert result["options"][0]["page_id"] == "p1"
     assert any(f["quote"] == info for f in result["facts"])
+
+
+def test_locally_compile_original_rejected_proposal_from_exact_saved_and_settled_protocol():
+    import json
+    from app.integration.business_versions import EXPERIMENT_DEPTH_RETRY_VERSION
+    from app.integration.deep_editorial import _INSTRUCTIONS, _CORRECTION_PROMPT, compile_archived_editorial
+    from app.integration.semantic_research import MODEL, PROTOCOL, _fingerprint
+
+    args, anchor, _ = correction_fixture()
+    pages = args[0]
+    first = "Our Ceramics Skills Lab is the only classroom in the center that accepts one assistance dog."
+    second = "We ask that all dogs be fully housebroken and well-behaved around other guests."
+    third = "A separate fee of $10 per visit applies in the presence of animals."
+    caveat = "Assistance dogs must remain with their handlers during the entire scheduled ceramics lesson."
+    pages[1]["text"] = pages[1]["sections"][0]["text"] = f"{first} {second} {third} {caveat}"
+    diagnostics = {"diagnostics": [{"proposal": 0, "code": "UNBOUND_OR_QUERY_MISMATCHED_FACT"}]}
+    payload = build_editorial_context(*args, correction_diagnostics=diagnostics, preferred_query_ids=["q1"])
+    option = payload["options"][0]
+    fact = next(f for f in payload["facts"] if f["quote"] == f"{first} {second} {third}")
+    assert fact["nearby_qualifiers"] == [caveat]
+    row = {"option": option["id"], "anchor": "A0", "operation": "insert_after",
+           "facts": [fact["id"]],
+           "copy": ("We welcome one assistance dog only in one designated classroom, the Ceramics Skills Lab. "
+                    + second + " " + third + " " + caveat),
+           "measurement_facts": [
+               {"fact": fact["id"], "criterion": "one designated classroom, the Ceramics Skills Lab"},
+               {"fact": fact["id"], "criterion": third},
+           ], "observation": "The services page doesn't show the assistance dog policy near the offer.",
+           "decision": "Visitors need to know which classroom allows assistance dogs and at what fee.",
+           "rationale": "Put the exact room, conditions and policy limits next to the service offer.",
+           "comparison_detail": "", "priority": "High", "effort": "One paragraph",
+           "scores": {"intent": 3, "usefulness": 3, "placement": 3}}
+    key = "outreach-v2:inv-offline:" + EXPERIMENT_DEPTH_RETRY_VERSION
+    short = _fingerprint(key)[:24]
+    prefix = "outreach-semantic:" + short + ":analysis"
+    db = Records()
+    prompt_sha = _fingerprint([_INSTRUCTIONS + _CORRECTION_PROMPT, json.dumps(payload, ensure_ascii=False, sort_keys=True)])
+    db.append("outreach_semantic_plan", {"record_id": prefix + ":plan", "protocol": PROTOCOL,
+        "stage": "analysis", "model": MODEL, "prompt_sha256": prompt_sha})
+    usage = {"prompt_tokens": 224, "completion_tokens": 275}
+    db.append("outreach_semantic_response", {"record_id": prefix, "protocol": PROTOCOL, "stage": "analysis",
+         "model": MODEL, "prompt_sha256": prompt_sha, "provider_response_id": "saved-archival-provider-a",
+         "reservation": 1, "finish_reason": "stop", "text": json.dumps({"proposals": [row]}), "usage": usage})
+    db.append("outreach_provider_budget", {"record_id": "reserve", "job_key": key, "event": "reserve_model",
+                                         "sequence": 1, "model": MODEL, "business_stage": "analysis"})
+    db.append("outreach_depth_editorial_selected", {"record_id": "outreach-depth-editorial-selected:" + short,
+             "selection": [[], [], {"status": "INCOMPLETE", "plan_id": prefix + ":plan", "payload_sha256": _fingerprint(payload),
+                "diagnostics": [{"proposal": 0, "option": option["id"], "code": "NUMBERS_OR_POLICIES_REQUIRE_VERBATIM_SOURCE"}]}]})
+    def compile_selected():
+        return compile_archived_editorial(*args, store=db, source_job_key=key, correction_diagnostics=diagnostics,
+                                          preferred_query_ids=["q1"])
+    assert compile_selected()[2]["reason"] == "ORIGINAL_EDITORIAL_API_USAGE_NOT_EXACTLY_SETTLED"
+    db.append("outreach_provider_budget", {"record_id": "settle", "job_key": key, "event": "settle_model",
+                                         "sequence": 1, "model": MODEL, **usage})
+    with patch("app.integration.deep_editorial.run_stage", side_effect=AssertionError("Forbidden new model execution")):
+        findings, edits, trace = compile_selected()
+    assert findings and edits, trace
+    assert trace["canonical_sentences_replaced"] == 1 and trace["new_editorial_calls"] == 0
+    assert edits[0]["proposed_copy"] == f"{first} {second} {third} {caveat}"
+    assert edits[0]["measurement_facts"][0]["criterion"] == first
+    assert edits[0]["measurement_facts"][1]["criterion"] == third
+    assert {s["quote"] for s in edits[0]["source_passages"]} == {fact["quote"], caveat}
+    pages[1]["text"] = first + " Updated evidence invalidates archival bindings."
+    assert compile_selected()[2]["reason"] == "EXACT_ARCHIVED_PLAN_OR_RESPONSE_DID_NOT_MATCH"

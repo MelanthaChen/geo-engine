@@ -130,12 +130,13 @@ def test_competitor_quote_cannot_validate_target_fact():
     assert depth._score("nothing structured", plan=plan, arm="original") is None
 
 
-def test_exact_continuation_uses_one_destination_and_never_scores_rank_or_searches():
+@pytest.mark.parametrize("version", ["v6", "v7"])
+def test_exact_continuation_uses_one_destination_and_never_scores_rank_or_searches(version):
     from app.experiment.experiment_service import ExperimentService, SOURCE_ONLY_INTERVENTION_DATASET
     from app.models.experiment import Experiment
     from app.storage.experiment_repository import ExperimentRepository
 
-    key = "outreach-v2:inv-depth:business-v3-experiment-v6"
+    key = "outreach-v2:inv-depth:business-v3-experiment-" + version
     d = create_engine("sqlite://")
     Base.metadata.create_all(d)
     with Session(d) as db:
@@ -168,8 +169,20 @@ def test_exact_continuation_uses_one_destination_and_never_scores_rank_or_search
         ledger.authorize_business_v3()
         with pytest.raises(ProviderBudgetBlocked, match="cannot perform new searches"):
             ledger.reserve_search("exa", visibility_query_id="old", visibility_sequence=1)
-        with pytest.raises(ProviderBudgetBlocked, match="allows one funded analysis"):
+        restriction = "permits only the exact candidate samples" if version == "v7" else "allows one funded analysis"
+        with pytest.raises(ProviderBudgetBlocked, match=restriction):
             ledger.reserve_model("gpt-6-luna", [], 100, grounded_query_id="q", grounded_sequence=1)
+        if version == "v7":
+            assert ledger.model_call_limit == 8
+            with pytest.raises(ProviderBudgetBlocked, match=restriction):
+                ledger.reserve_model("gpt-6-luna", [], 100, business_stage="analysis")
+            with pytest.raises(ProviderBudgetBlocked, match=restriction):
+                ledger.reserve_model("gpt-6-luna", [], 100, business_stage="understanding")
+            with pytest.raises(ProviderBudgetBlocked, match="exact authorized"):
+                ledger.depth_study_projection(searches=0, semantic=True, samples=8)
+            assert ledger.depth_study_projection(
+                searches=0, semantic=False, samples=8
+            )["remaining_worst_case_hold_usd"] == .052096
         kwargs = dict(db=db, audit=audit, job_key=key, store=store, budget=ledger, provider=provider)
         result, = depth.evaluate_candidates(parent, discovery, [candidate], {}, **kwargs)
         assert result["status"] == "COMPLETE" and result["protocol"] == depth.SOURCE_ONLY_PROTOCOL

@@ -13,7 +13,7 @@ from pathlib import Path
 from app.integration.business_versions import (
     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION,
     LEGACY_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION,
-    EXPERIMENT_DEPTH_RETRY_VERSION,
+    EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION,
     business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
 )
 
@@ -125,13 +125,19 @@ class OutreachProviderBudget:
         self._business_v3_cost_cap = cap
 
     def _depth_study(self) -> bool:
-        return self.job_key.rpartition(":")[2] in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}
+        return self.job_key.rpartition(":")[2] in {
+            EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION,
+        }
+
+    def _source_locked_study(self) -> bool:
+        return self.job_key.endswith(":" + EXPERIMENT_DEPTH_LOCKED_VERSION)
 
     def depth_study_projection(self, *, searches, semantic, samples):
         """Report conservative remaining holds, not estimates of the final bill."""
         if (not self._depth_study() or not self._business_v3_authorized or self._inherited_provider_summary is None
                 or type(searches) is not int or not 0 <= searches <= 2 or type(semantic) is not bool
                 or (self.job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION) and searches != 0)
+                or (self._source_locked_study() and (searches != 0 or semantic))
                 or type(samples) is not int or samples not in (0, 4, 8)):
             raise ProviderBudgetBlocked("Depth study requires an exact authorized, inherited business budget")
         _, models, _, search, _ = self._load_ledger()
@@ -157,6 +163,8 @@ class OutreachProviderBudget:
 
     @property
     def model_call_limit(self) -> int:
+        if self._source_locked_study():
+            return 8  # New controlled observations only, on up to two exact locked edits.
         if self._depth_study():
             return 9  # One evidence synthesis and at most two independent four-answer studies.
         return (self.MAX_EXPERIMENT_BUSINESS_MODEL_CALLS
@@ -164,10 +172,26 @@ class OutreachProviderBudget:
 
     def inherit_business_checkpoint(self, source_key: str, *, legacy_source_key: str | None = None,
                                     pilot_source_key: str | None = None, paired_source_key: str | None = None,
-                                    analysis_source_key: str | None = None, refinement_source_key: str | None = None):
+                                    analysis_source_key: str | None = None, refinement_source_key: str | None = None,
+                                    depth_source_key: str | None = None):
         """Carry each proven earlier ledger into the original cumulative ceiling."""
         base, _, version = self.job_key.rpartition(":")
         prior_version = business_checkpoint_predecessor(version)
+        if version == EXPERIMENT_DEPTH_LOCKED_VERSION:
+            if (not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
+                    or depth_source_key != f"{base}:{EXPERIMENT_DEPTH_VERSION}"):
+                raise ProviderBudgetBlocked("Source-locked testing requires the exact settled earlier correction")
+            source = OutreachProviderBudget(self.store, source_key)
+            source.inherit_business_checkpoint(depth_source_key, legacy_source_key=legacy_source_key,
+                                               pilot_source_key=pilot_source_key, paired_source_key=paired_source_key,
+                                               analysis_source_key=analysis_source_key,
+                                               refinement_source_key=refinement_source_key)
+            if source.has_unsettled_provider():
+                raise ProviderBudgetBlocked("The earlier version has unresolved provider usage")
+            self._inherited_provider_summary = source.public_spending_summary()
+            return
+        if depth_source_key is not None:
+            raise ProviderBudgetBlocked("The extra ledger is only for source-locked testing")
         if version == EXPERIMENT_DEPTH_RETRY_VERSION:
             if (not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
                     or refinement_source_key != f"{base}:{EXPERIMENT_REFINEMENT_VERSION}"):
@@ -544,7 +568,7 @@ class OutreachProviderBudget:
     def reserve_search(self, provider_name: str, *, visibility_query_id: str | None = None,
                        visibility_sequence: int | None = None):
         provider = provider_name.lower()
-        if self.job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION):
+        if self.job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION) or self._source_locked_study():
             raise ProviderBudgetBlocked("The exact depth continuation cannot perform new searches")
         if self.job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION):
             raise ProviderBudgetBlocked("Refinement cannot replay discovery searches")
@@ -632,6 +656,8 @@ class OutreachProviderBudget:
         _, existing_reservations, existing_settlements, search_reservations, search_settlements = self._load_ledger()
         if model != "gpt-6-luna":
             raise ProviderBudgetBlocked("Outreach research is restricted to the bounded GPT-6 Luna model path")
+        if self._source_locked_study() and (business_stage is not None or not experiment_sample):
+            raise ProviderBudgetBlocked("The source-locked continuation permits only the exact candidate samples")
         if self._depth_study() and (
                 not self._business_v3_authorized or self._inherited_provider_summary is None
                 or grounded_query_id is not None or grounded_sequence is not None

@@ -452,7 +452,7 @@ def _new_fact(quote, old):
     return len(words - _factual_words(old)) >= 2 and not _contains(old, quote)
 
 
-def _validate_proposal(proposal, context, pages, queries, observations, competitor_pages, prior_edits):
+def _validate_proposal(proposal, context, pages, queries, observations, competitor_pages, prior_edits, *, source_locked=False):
     option = next((r for r in context["options"] if r["id"] == proposal.get("option")), None)
     if not option:
         raise ValueError("UNKNOWN_DESTINATION")
@@ -489,6 +489,13 @@ def _validate_proposal(proposal, context, pages, queries, observations, competit
     if any(not _contains(copy, qualifier) for fact in facts for qualifier in fact["nearby_qualifiers"]):
         raise ValueError("OMITS_FIRST_PARTY_POLICY_QUALIFIER")
     supporting = [{"page_id": f["page_id"], "quote": f["quote"]} for f in facts]
+    if source_locked:
+        if allowed_ids is None or operation != "insert_after":
+            raise ValueError("SOURCE_LOCK_REQUIRES_EXACT_DECISION_TOUCHPOINT")
+        # A locally locked repair can include *only* archive-assigned neighboring
+        # constraints next to the paid proposal's selected facts, not new sources.
+        supporting.extend({"page_id": f["page_id"], "quote": q} for f in facts for q in f["nearby_qualifiers"]
+                          if q in _split(copy) and not _exact(f["quote"], q))
     if operation == "replace":
         at = body.index(anchor)
         rest = body[:at] + body[at + len(anchor):]
@@ -504,11 +511,14 @@ def _validate_proposal(proposal, context, pages, queries, observations, competit
     if not 1 <= len(supporting) <= 3:
         raise ValueError("CITATION_COUNT_EXCEEDS_VALIDATION_LIMIT")
     quotes = [r["quote"] for r in supporting]
+    exact_sentences = {sentence for quote in quotes for sentence in _split(quote)} if source_locked else set()
     for sentence in _split(copy):
         if len(sentence.split()) < 5:
             raise ValueError("FRAGMENTED_COPY")
         if _contains(rest, sentence):
             raise ValueError("DUPLICATED_DESTINATION_COPY")
+        if source_locked and sentence not in exact_sentences:
+            raise ValueError("COMPILED_SENTENCE_NOT_EXACT_FIRST_PARTY_COPY")
         if re.search(r"\d", sentence) or _RISKY.search(sentence) or _POLICY.search(sentence):
             if not any(_norm(sentence) == _norm(quoted) or
                        (allowed_ids is not None and any(_norm(sentence) == _norm(s) for s in _split(quoted)))
@@ -607,6 +617,15 @@ def select_editorial_candidates(pages, queries, identity, observations, competit
         trace["reason"] = payload["status"]
         return [], [], trace
     key = "outreach-semantic:" + _fingerprint(job_key)[:24] + ":analysis"
+    instructions = _INSTRUCTIONS + (_CORRECTION_PROMPT if correction_diagnostics is not None else "")
+    saved = store.get_record(key + ":plan") or {}
+    prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    source_locked = (correction_diagnostics is not None
+                     and saved.get("prompt_sha256") != _fingerprint([instructions, prompt]))
+    if source_locked:
+        # Older complete and pending plans stay reproducible. New assignments
+        # require source indices instead of asking the model to restate policies.
+        instructions += _SOURCE_LOCK_ADDITION
     trace.update(plan_id=key + ":plan", payload_sha256=_fingerprint(payload))
     if provider is None and store.get_record(key) is None:
         trace["reason"] = "No authorized semantic provider was available."
@@ -616,14 +635,16 @@ def select_editorial_candidates(pages, queries, identity, observations, competit
         return [], [], trace
     budget.authorize_business_v3()
     raw, reason = run_stage("analysis", payload, provider=provider, budget=budget, store=store, job_key=job_key,
-                            instructions=_INSTRUCTIONS + (_CORRECTION_PROMPT if correction_diagnostics is not None else ""))
+                            instructions=instructions)
     if reason or not raw:
         trace["reason"] = reason or "No structured editorial response."
         return [], [], trace
     accepted = []
     for i, row in enumerate(_list(raw.get("proposals"))[:3]):
         try:
-            finding, edit = _validate_proposal(row, payload, pages, queries, observations, competitor_pages, prior_edits)
+            proposal = _locked_from_refs(row, payload) if source_locked else row
+            finding, edit = _validate_proposal(proposal, payload, pages, queries, observations, competitor_pages, prior_edits,
+                                               source_locked=source_locked)
         except ValueError as exc:
             trace["diagnostics"].append({"proposal": i, "option": _text(row.get("option"), 12), "code": str(exc)})
             continue
@@ -648,3 +669,195 @@ def select_editorial_candidates(pages, queries, identity, observations, competit
     trace["status"] = "VALIDATED" if output else "INCOMPLETE"
     trace["reason"] = None if output else "The captured evidence did not support a sufficiently distinct, testable edit."
     return [pair[0] for pair in output], [pair[1] for pair in output], trace
+
+
+_SOURCE_LOCK_ADDITION = """
+For decision-touchpoint proposals, do not write or paraphrase any website copy; provide its ordered
+verbatim source sentence references instead, in "source_sentences":[{"fact":"F0","index":0}].
+Each index is zero-based within the selected fact's quote split at sentence boundaries, then its
+adjacent policy sentences from nearby_qualifiers. Select every exact condition that accompanied the
+chosen fact. The renderer assembles these immutable sentences. Give measurement criteria as exact
+short phrases within the corresponding selected source quotes; do not paraphrase them.
+"""
+
+
+def _native_fact_sentences(fact):
+    return [s for text in (fact["quote"], *fact.get("nearby_qualifiers", [])) for s in _split(text)]
+
+
+def _locked_from_refs(row, context):
+    """Mechanical source-ID assembler for future paid proposals; never calls the model."""
+    option = next((o for o in context["options"] if o["id"] == row.get("option")), None)
+    fact_ids = row.get("facts")
+    if (not option or not option.get("allowed_fact_ids") or not isinstance(fact_ids, list)
+            or any(not isinstance(f, str) or f not in option["allowed_fact_ids"] for f in fact_ids)):
+        raise ValueError("INVALID_SOURCE_LOCK_FACT_SELECTION")
+    facts = {f["id"]: f for f in context["facts"] if f["id"] in fact_ids}
+    refs = _list(row.get("source_sentences"))
+    if not 1 <= len(refs) <= 8:
+        raise ValueError("MISSING_SOURCE_LOCKED_SENTENCES")
+    copy = []
+    for ref in refs:
+        fact, index = ref.get("fact"), ref.get("index")
+        if not isinstance(fact, str) or fact not in facts or type(index) is not int or index < 0:
+            raise ValueError("INVALID_SOURCE_LOCK_REFERENCE")
+        sentences = _native_fact_sentences(facts[fact])
+        if index >= len(sentences) or sentences[index] in copy:
+            raise ValueError("INVALID_SOURCE_LOCK_REFERENCE")
+        copy.append(sentences[index])
+    return {**row, "copy": " ".join(copy)}
+
+
+def _match_native(piece, candidates, *, measurement=False):
+    """Map a paraphrase to one native sentence. Do not replace a wrong number or choice."""
+    unique = list(dict.fromkeys(candidates))
+    if piece in unique:
+        return piece
+    if measurement and any(_contains(sentence, piece) for sentence in unique):
+        return piece
+    requested = _factual_words(piece)
+    numbers = set(re.findall(r"\d+(?:[.,]\d+)*", piece))
+    ranked = []
+    for sentence in unique:
+        if not sentence.endswith("."):
+            continue
+        exact_words = _factual_words(sentence)
+        overlap = requested & exact_words
+        actual_numbers = set(re.findall(r"\d+(?:[.,]\d+)*", sentence))
+        if (len(overlap) < 4 or (numbers - actual_numbers) or
+                len(overlap) / max(1, len(requested)) < (.62 if measurement else .55)):
+            continue
+        # Preserve the named subject where present; matching an unrelated fact
+        # using a generic phrase such as 'the only room' is not sufficient.
+        labels = re.findall(r"\b[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+)+\b", piece)
+        if any(not _contains(sentence, label) for label in labels):
+            continue
+        union = requested | exact_words
+        weighted = len(overlap) / max(1, len(union))
+        ranked.append((len(overlap), weighted, sentence))
+    ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    if not ranked or (len(ranked) > 1 and ranked[0][0] == ranked[1][0] and
+                      abs(ranked[0][1] - ranked[1][1]) < .12):
+        raise ValueError("AMBIGUOUS_OR_UNSUPPORTED_POLICY_PARAPHRASE")
+    return ranked[0][2]
+
+
+def _compile_archived_row(row, context):
+    option = next((o for o in context["options"] if o["id"] == row.get("option")), None)
+    ids = row.get("facts")
+    if (not option or not option.get("allowed_fact_ids") or not isinstance(ids, list)
+            or any(not isinstance(i, str) or i not in option["allowed_fact_ids"] for i in ids)):
+        raise ValueError("INVALID_ARCHIVED_ASSIGNED_FACTS")
+    by_id = {f["id"]: f for f in context["facts"] if f["id"] in ids}
+    native = list(dict.fromkeys(s for f in by_id.values() for s in _native_fact_sentences(f)))
+    original = list(_split(row["copy"]))
+    locked = [_match_native(sentence, native) for sentence in original]
+    if len(set(locked)) != len(original) or not any(a != b for a, b in zip(original, locked)):
+        raise ValueError("NO_UNIQUE_CANONICAL_POLICY_REPAIR")
+    rubric = []
+    for item in _list(row.get("measurement_facts"))[:4]:
+        ident = item.get("fact")
+        criterion = _text(item.get("criterion"), 120)
+        if not isinstance(ident, str) or ident not in by_id or not criterion:
+            raise ValueError("INVALID_ARCHIVED_MEASUREMENT_CRITERION")
+        # Criteria can only cite the selected original packet (not a nearby
+        # constraint unless the original rubric independently selected it).
+        eligible = [sentence for sentence in _split(by_id[ident]["quote"]) if sentence in locked]
+        canonical = _match_native(criterion, eligible, measurement=True)
+        if len(canonical) > 120 or len(canonical.split()) > 18:
+            raise ValueError("CANONICAL_CRITERION_OUTSIDE_SAVED_RUBRIC_LIMIT")
+        rubric.append({"fact": ident, "criterion": canonical})
+    return {**row, "copy": " ".join(locked), "measurement_facts": rubric}, sum(a != b for a, b in zip(original, locked))
+
+
+def compile_archived_editorial(pages, queries, identity, observations, competitor_pages, *, store, source_job_key,
+                               prior_edits=(), correction_diagnostics=None, preferred_query_ids=(), focus_urls=()):
+    """Read and compile a previously rejected settled response; no provider or ledger writes."""
+    from app.integration.business_versions import EXPERIMENT_DEPTH_RETRY_VERSION
+    from app.integration.evidence_recovery import _prior_ledger
+    from app.integration.semantic_research import MODEL, PROTOCOL
+
+    trace = {"status": "INCOMPLETE", "diagnostics": [], "new_editorial_calls": 0,
+             "protocol": "archived_editorial_source_lock/v1"}
+    def reject(reason):
+        trace["reason"] = reason
+        return [], [], trace
+    if not source_job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION) or correction_diagnostics is None:
+        return reject("WRONG_PREDECESSOR_OR_MISSING_CORRECTION_CONTEXT")
+    key = "outreach-semantic:" + _fingerprint(source_job_key)[:24] + ":analysis"
+    trace["plan_id"] = key + ":plan"
+    payload = build_editorial_context(pages, queries, identity, observations, competitor_pages,
+                                      focus_urls=focus_urls, prior_edits=prior_edits,
+                                      correction_diagnostics=correction_diagnostics,
+                                      preferred_query_ids=preferred_query_ids)
+    trace["payload_sha256"] = _fingerprint(payload)
+    trace["coverage"] = payload.get("coverage", [])
+    prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    expected = {"record_id": key + ":plan", "protocol": PROTOCOL, "stage": "analysis",
+                "model": MODEL, "prompt_sha256": _fingerprint([_INSTRUCTIONS + _CORRECTION_PROMPT, prompt])}
+    archived = store.get_record(key) or {}
+    if (payload.get("status") != "ELIGIBLE" or store.get_record(key + ":plan") != expected or
+            archived.get("record_id") != key or archived.get("stage") != "analysis" or
+            archived.get("protocol") != PROTOCOL or archived.get("prompt_sha256") != expected["prompt_sha256"] or
+            archived.get("finish_reason") != "stop" or not isinstance(archived.get("provider_response_id"), str)
+            or not archived["provider_response_id"] or type(archived.get("reservation")) is not int):
+        return reject("EXACT_ARCHIVED_PLAN_OR_RESPONSE_DID_NOT_MATCH")
+    sealed = store.get_record("outreach-depth-editorial-selected:" + _fingerprint(source_job_key)[:24]) or {}
+    selection = sealed.get("selection")
+    if (not isinstance(selection, list) or len(selection) != 3 or selection[0] != [] or selection[1] != []
+            or not isinstance(selection[2], dict) or selection[2].get("status") != "INCOMPLETE"
+            or selection[2].get("plan_id") != key + ":plan"
+            or selection[2].get("payload_sha256") != trace["payload_sha256"]):
+        return reject("PREDECESSOR_IS_NOT_THE_SEALED_REJECTED_SELECTION")
+    usage = archived.get("usage") or {}
+    ledger, closed = _prior_ledger(store, source_job_key)
+    reservation = ledger["reserve_model"].get(archived["reservation"], {})
+    settlement = ledger["settle_model"].get(archived["reservation"], {})
+    if (not closed or reservation.get("business_stage") != "analysis" or reservation.get("model") != MODEL
+            or not settlement or settlement.get("model") != archived.get("model")
+            or any(type(usage.get(field)) is not int or usage[field] < 0 or usage[field] != settlement.get(field)
+                   for field in ("prompt_tokens", "completion_tokens"))):
+        return reject("ORIGINAL_EDITORIAL_API_USAGE_NOT_EXACTLY_SETTLED")
+    try:
+        raw = json.loads(archived.get("text") or "")
+    except (TypeError, ValueError):
+        return reject("INVALID_ARCHIVED_EDITORIAL_JSON")
+    if not isinstance(raw, dict):
+        return reject("INVALID_ARCHIVED_EDITORIAL_JSON")
+    proposals = _list(raw.get("proposals"))[:3]
+    tagged = [d for d in _list(selection[2].get("diagnostics"))
+              if d.get("code") == "NUMBERS_OR_POLICIES_REQUIRE_VERBATIM_SOURCE"]
+    # No choice after seeing results: lock the first paid-ranked proposal whose
+    # saved diagnostic identifies the narrowly repairable verbatim failure.
+    eligible = sorted((d for d in tagged if type(d.get("proposal")) is int and 0 <= d["proposal"] < len(proposals)),
+                      key=lambda d: d["proposal"])
+    if not eligible:
+        return reject("NO_VERBATIM_POLICY_REJECTION_IN_SEALED_RESPONSE")
+    note = eligible[0]
+    row = proposals[note["proposal"]]
+    if row.get("option") != note.get("option"):
+        return reject("ARCHIVED_REJECTION_OPTION_MISMATCH")
+    trace.update(proposal_index=note["proposal"], original_code=note["code"],
+                 archived_response_sha256=_fingerprint(archived["text"]))
+    try:
+        _validate_proposal(row, payload, pages, queries, observations, competitor_pages, prior_edits)
+    except ValueError as exc:
+        if str(exc) != note["code"]:
+            return reject("ORIGINAL_REJECTION_NOT_REPRODUCIBLE")
+    else:
+        return reject("ORIGINAL_REJECTION_NOT_REPRODUCIBLE")
+    try:
+        compiled, replacements = _compile_archived_row(row, payload)
+        finding, edit = _validate_proposal(compiled, payload, pages, queries, observations, competitor_pages, prior_edits,
+                                           source_locked=True)
+    except ValueError as exc:
+        trace["diagnostics"].append({"proposal": note["proposal"], "option": row["option"], "code": str(exc)})
+        return reject("ARCHIVED_POLICY_COPY_COULD_NOT_BE_SAFELY_SOURCE_LOCKED")
+    edit.update(analysis_provenance="ARCHIVED_PAID_PROPOSAL_CANONICAL_SOURCE_LOCK",
+                archival_editorial_proof={"plan_id": key + ":plan", "proposal_index": note["proposal"],
+                                          "payload_sha256": trace["payload_sha256"],
+                                          "archived_response_sha256": trace["archived_response_sha256"]})
+    trace.update(status="VALIDATED", reason=None, canonical_sentences_replaced=replacements,
+                 controlled_eligible_candidates=int(edit["controlled_candidate_eligible"]),
+                 editorial_only_candidates=int(not edit["controlled_candidate_eligible"]))
+    return [finding], [edit], trace

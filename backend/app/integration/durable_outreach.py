@@ -8,7 +8,7 @@ from sqlalchemy import MetaData,Table,Column,String,Text,Integer,or_,select,text
 from app.integration.business_versions import (
     BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
     EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
-    LEGACY_BUSINESS_VERSION,
+    EXPERIMENT_DEPTH_LOCKED_VERSION, LEGACY_BUSINESS_VERSION,
     business_checkpoint_predecessor,
 )
 from app.integration.discovery_evidence import build_discovery_evidence
@@ -301,7 +301,7 @@ def _admit_v3(db, key, profile, *, mode):
                 raise ValueError("This versioned key was already bound to a different profile or admission mode")
             return public(current)
         if mode == "routine":
-            if profile.get("report_version") in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}:
+            if profile.get("report_version") in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
                 raise ValueError("Evidence refinement requires an existing authorized incomplete experiment")
             other_versions = {base, f"{base}:{QUALITY_VERSION}",
                               *(f"{base}:{item}" for item in BUSINESS_VERSIONS)} - {key}
@@ -489,19 +489,37 @@ def advance(db,key):
                                 raise ValueError("The original experiment input checkpoint is unavailable")
                             source_checkpoint = {"job_key": parent_key, "result": source_result,
                                                  "audit_id": parent["audit_id"]}
-                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}:
+                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
                                 controlled = source_result["report_evidence"].get("controlled_intervention") or {}
                                 if (controlled.get("status") != "COMPLETE" or type(parent["experiment_id"]) is not int
                                         or parent["experiment_id"] != controlled.get("experiment_id")):
                                     raise ValueError("The paid paired samples are not a completed exact experiment checkpoint")
                                 source_checkpoint["experiment_id"] = parent["experiment_id"]
                                 analysis_parent, analysis_result = parent, source_result
-                                if version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}:
+                                if version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
                                     if (source_result["report_evidence"].get("quality") or {}).get("status") != "READY_FOR_ADMIN_REVIEW":
                                         raise ValueError("Extended study requires the completed evidence-checked source")
                                     refinement_result = source_result
-                                    if version == EXPERIMENT_DEPTH_RETRY_VERSION:
-                                        depth = source_result["report_evidence"].get("deep_study") or {}
+                                    depth_parent_result = source_result
+                                    if version == EXPERIMENT_DEPTH_LOCKED_VERSION:
+                                        phase = source_result["report_evidence"].get("deep_study") or {}
+                                        if (phase.get("new_candidate_ids") or phase.get("evaluations")
+                                                or not any(item.get("code") == "NUMBERS_OR_POLICIES_REQUIRE_VERBATIM_SOURCE"
+                                                           for item in (phase.get("editorial") or {}).get("diagnostics") or [])):
+                                            raise ValueError("Source-locked testing only follows the exact untested policy rejection")
+                                        depth_key = f"{base}:{EXPERIMENT_DEPTH_VERSION}"
+                                        depth_job = _completed_parent(db, depth_key)
+                                        depth_parent_result = json.loads(depth_job["result"] or "{}")
+                                        scoped = {k: v for k, v in json.loads(depth_job["profile"]).items() if k not in excluded}
+                                        if (encoded(scoped) != encoded(requested)
+                                                or any(depth_job[k] != parent[k] for k in ("audit_id", "property_id", "experiment_id"))
+                                                or depth_parent_result.get("report_version") != EXPERIMENT_DEPTH_VERSION
+                                                or source_result.get("prior_business_result_version") != depth_parent_result.get("source_profile_version")
+                                                or (depth_parent_result.get("report_evidence") or {}).get("controlled_intervention") != controlled):
+                                            raise ValueError("Source-locked testing cannot attach to a different study")
+                                        source_checkpoint["depth_budget_key"] = depth_key
+                                    if version in {EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
+                                        depth = depth_parent_result["report_evidence"].get("deep_study") or {}
                                         expanded = depth.get("expanded_discovery") or {}
                                         if (depth.get("status") != "PARTIAL" or depth.get("new_candidate_ids")
                                                 or depth.get("evaluations") or expanded.get("status") != "COMPLETE"
@@ -514,7 +532,7 @@ def advance(db,key):
                                         if (encoded(ref_scope) != encoded(requested)
                                                 or any(old_refinement[k] != parent[k] for k in ("audit_id", "property_id", "experiment_id"))
                                                 or refinement_result.get("report_version") != EXPERIMENT_REFINEMENT_VERSION
-                                                or source_result.get("prior_business_result_version") != refinement_result.get("source_profile_version")
+                                                or depth_parent_result.get("prior_business_result_version") != refinement_result.get("source_profile_version")
                                                 or (refinement_result.get("report_evidence") or {}).get("controlled_intervention") != controlled):
                                             raise ValueError("The previous refinement is not tied to the same study")
                                         source_checkpoint["refinement_budget_key"] = refinement_key
@@ -531,7 +549,7 @@ def advance(db,key):
                                     source_checkpoint["analysis_budget_key"] = analysis_key
                                     source_checkpoint["paired_source"] = {"job_key": analysis_key, "result": analysis_result,
                                          "audit_id": analysis_parent["audit_id"], "experiment_id": analysis_parent["experiment_id"]}
-                                if version in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}:
+                                if version in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
                                     # A v3 admission may own its experiment, or it may have inherited
                                     # v2's exact plan. Never bind that plan to a new key or re-run it.
                                     paired_key = f"{base}:{EXPERIMENT_REPAIR_VERSION}"
@@ -561,10 +579,10 @@ def advance(db,key):
                                             or encoded(pilot_profile) != encoded(requested)):
                                         raise ValueError("The earlier pilot budget cannot be bound to this exact case")
                                     source_checkpoint["pilot_budget_key"] = pilot_key
-                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}:
+                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
                                 legacy_key = f"{base}:{LEGACY_BUSINESS_VERSION}"
                                 legacy = db.execute(select(job_table).where(job_table.c.id == legacy_key)).mappings().first()
-                                if legacy and version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION} and not source_checkpoint.get("pilot_budget_key"):
+                                if legacy and version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION} and not source_checkpoint.get("pilot_budget_key"):
                                     raise ValueError("The intermediate experimental budget could not be recovered")
                                 if legacy:
                                     earlier = {k: v for k, v in json.loads(legacy["profile"]).items() if k not in excluded}
@@ -613,7 +631,7 @@ def advance(db,key):
                                           historical_key=f"{base}:{QUALITY_VERSION}" if parent else None)
                 update(db, key, audit_id=audit.id)
                 evidence = build_discovery_evidence(profile, audit.pages, crawl_note=audit.error_message,
-                                                   full_capture=version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION})
+                                                   full_capture=version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION})
                 from app.experiment.token_usage_profiler import OutreachProviderBudget
                 with OutreachProviderBudget(store, key) as active_budget:
                     if source_checkpoint is not None:
@@ -626,6 +644,7 @@ def advance(db,key):
                                     != source_checkpoint.get("analysis_budget_key") else None,
                             analysis_source_key=source_checkpoint.get("analysis_budget_key"),
                             refinement_source_key=source_checkpoint.get("refinement_budget_key"),
+                            depth_source_key=source_checkpoint.get("depth_budget_key"),
                         )
                     outcome = run_owner_research_pipeline(
                         db, profile={**profile, "property_id": property_id}, store_root=".unused",

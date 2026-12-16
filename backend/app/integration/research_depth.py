@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from decimal import Decimal, ROUND_UP
 
-from app.integration.business_versions import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_REFINEMENT_VERSION
+from app.integration.business_versions import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_REFINEMENT_VERSION
 from app.integration.semantic_research import _exact, _fingerprint
 
 
@@ -13,7 +13,7 @@ def _money_up(amount: Decimal) -> float:
     return float(amount.quantize(Decimal("0.0001"), rounding=ROUND_UP))
 
 
-def budget_projection(budget, *, discovery_count=2, candidates=2, live_queries=2):
+def budget_projection(budget, *, discovery_count=2, candidates=2, live_queries=2, editorial=True):
     from app.experiment.token_usage_profiler import MODEL_TOKEN_PRICING
 
     summary = budget.public_spending_summary()
@@ -22,7 +22,7 @@ def budget_projection(budget, *, discovery_count=2, candidates=2, live_queries=2
     per_output = Decimal(str(priced["output"])) / 1_000_000
     # One editorial request + at most two candidates with two complete pairs each.
     added = (Decimal(str(budget.SEARCH_COST_USD["exa"])) * discovery_count
-             + per_input + 2800 * per_output
+             + ((per_input + 2800 * per_output) if editorial else Decimal(0))
              + (per_input + 1024 * per_output) * (4 * candidates))
     ceiling = Decimal(str(summary["configured_ceiling_usd"]))
     current = Decimal(str(summary["reserved_or_accounted_usd"]))
@@ -75,9 +75,13 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
     from app.providers import ProviderManager
 
     report = deepcopy(prior.get("report_evidence") or {})
-    correcting = job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION)
-    predecessor = EXPERIMENT_DEPTH_VERSION if correcting else EXPERIMENT_REFINEMENT_VERSION
-    if (not job_key.endswith(":" + (EXPERIMENT_DEPTH_RETRY_VERSION if correcting else EXPERIMENT_DEPTH_VERSION))
+    locked = job_key.endswith(":" + EXPERIMENT_DEPTH_LOCKED_VERSION)
+    correcting = locked or job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION)
+    predecessor = (EXPERIMENT_DEPTH_RETRY_VERSION if locked else
+                   EXPERIMENT_DEPTH_VERSION if correcting else EXPERIMENT_REFINEMENT_VERSION)
+    version = (EXPERIMENT_DEPTH_LOCKED_VERSION if locked else
+               EXPERIMENT_DEPTH_RETRY_VERSION if correcting else EXPERIMENT_DEPTH_VERSION)
+    if (not job_key.endswith(":" + version)
             or prior.get("report_version") != predecessor
             or not prior.get("record_id") or store.get_record(prior["record_id"]) != prior
             or report.get("controlled_intervention", {}).get("status") != "COMPLETE"
@@ -105,7 +109,7 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
     projection_id = "outreach-depth-budget:" + job_key
     checkpoint = store.get_record(projection_id)
     if checkpoint is None:
-        projection = budget_projection(budget, discovery_count=0 if correcting else 2)
+        projection = budget_projection(budget, discovery_count=0 if correcting else 2, editorial=not locked)
         checkpoint = {"record_id": projection_id, "source": prior["record_id"], "projection": projection}
         store.append("outreach_depth_budget", checkpoint)
         if store.get_record(projection_id) != checkpoint:
@@ -147,13 +151,24 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
         if budget.has_unsettled_provider() and store.get_record(archived_response_id) is None:
             depth["limitations"].append("A provider request is unreconciled; no unrelated paid stages were started.")
             return report
-        findings, edits, editorial = select_editorial_candidates(
-            captures, raw_queries, identity, observations, compared_pages,
-            provider=ProviderManager.get_provider("chatgpt"), budget=budget, store=store, job_key=job_key,
-            prior_edits=existing,
-            **({"correction_diagnostics": previous_depth["editorial"],
-                "preferred_query_ids": [q["id"] for q in expanded.get("queries") or []]} if correcting else {}),
-        )
+        if locked:
+            from app.integration.deep_editorial import compile_archived_editorial
+
+            source_job_key = job_key.rpartition(":")[0] + ":" + EXPERIMENT_DEPTH_RETRY_VERSION
+            findings, edits, editorial = compile_archived_editorial(
+                captures, raw_queries, identity, observations, compared_pages, store=store,
+                source_job_key=source_job_key, prior_edits=existing,
+                correction_diagnostics=previous_depth.get("editorial_predecessor"),
+                preferred_query_ids=[q["id"] for q in expanded.get("queries") or []],
+            )
+        else:
+            findings, edits, editorial = select_editorial_candidates(
+                captures, raw_queries, identity, observations, compared_pages,
+                provider=ProviderManager.get_provider("chatgpt"), budget=budget, store=store, job_key=job_key,
+                prior_edits=existing,
+                **({"correction_diagnostics": previous_depth["editorial"],
+                    "preferred_query_ids": [q["id"] for q in expanded.get("queries") or []]} if correcting else {}),
+            )
         if not budget.has_unsettled_provider():
             selection = {"record_id": editorial_id, "binding": editorial_binding,
                          "selection": [findings, edits, editorial]}

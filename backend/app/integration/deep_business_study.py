@@ -131,10 +131,10 @@ def _fact_checks(edit, pages):
 
 
 def _build_plans(report, discovery, candidates, expanded, *, audit, job_key):
-    from app.integration.business_versions import EXPERIMENT_DEPTH_RETRY_VERSION
+    from app.integration.business_versions import EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION
 
     old = report.get("controlled_intervention") or {}
-    may_test_source = job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION)
+    may_test_source = job_key.rpartition(":")[2] in {EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}
     facts_by_page = {page["id"]: page for page in discovery.get("pages") or []}
     working = deepcopy(report)
     working["competitor_evidence"] = list(report.get("competitor_evidence") or []) + list(expanded.get("competitor_evidence") or [])
