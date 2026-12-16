@@ -464,7 +464,7 @@ class OutreachProviderBudget:
                     or any(not row.get("grounded_query_id") and row.get("business_stage") != "understanding"
                            for row in existing_reservations.values())):
                 raise ProviderBudgetBlocked("Grounded measurement requires an approved versioned job and unspent query")
-            worst = 0.50  # Conservative allowance for one bounded web tool call, not an invoice.
+            worst = 0.50  # Conservative allowance for one bounded Responses request, not an invoice.
         elif any(record.get("grounded_query_id") or record.get("business_stage")
                  for record in existing_reservations.values()):
             raise ProviderBudgetBlocked("Legacy model requests cannot share the business research allowance")
@@ -536,6 +536,12 @@ class OutreachProviderBudget:
             raise ProviderBudgetBlocked("Grounded evidence does not match a reserved query")
         return sequence not in settlements
 
+    @property
+    def grounded_web_action_limit(self) -> int:
+        # A single Responses request may expose search plus a follow-up page
+        # action. The v3 authorization and monetary reservation stay unchanged.
+        return 2 if self._business_v3_authorized else 1
+
     def settle_grounded_model(self, sequence, query_id, observation):
         if not self.grounded_model_pending(sequence, query_id):
             raise ProviderBudgetBlocked("Grounded query already settled")
@@ -544,9 +550,12 @@ class OutreachProviderBudget:
         usage = observation.get("provider_usage") or {}
         prompt, completion = usage.get("input_tokens"), usage.get("output_tokens")
         model, tools = observation.get("model"), observation.get("web_tool_calls")
-        if (observation.get("query_id") != query_id or not observation.get("provider_response_id")
+        response_id = observation.get("provider_response_id")
+        # Usage reconciliation is independent of whether the captured answer
+        # met evidence rules. Never rewrite an UNAVAILABLE observation to spend.
+        if (observation.get("query_id") != query_id or not isinstance(response_id, str) or not response_id.strip()
                 or not isinstance(model, str) or not (model == "gpt-6-luna" or model.startswith("gpt-6-luna-"))
-                or type(tools) is not int or not 0 <= tools <= 1
+                or type(tools) is not int or not 0 <= tools <= self.grounded_web_action_limit
                 or type(prompt) is not int or not 0 <= prompt <= 1_050_000
                 or type(completion) is not int or not 0 <= completion <= reservation["output_token_limit"]):
             raise ProviderBudgetBlocked("Provider usage is incomplete; the full grounded reservation stays charged")

@@ -4,8 +4,10 @@ import os
 import unittest
 from unittest.mock import patch
 
-from app.experiment.token_usage_profiler import OutreachProviderBudget
-from app.integration.grounded_visibility import PLATFORM_ID, parse_response
+from app.experiment.token_usage_profiler import OutreachProviderBudget, ProviderBudgetBlocked
+from app.integration.grounded_visibility import (
+    PLATFORM_ID, _query_plan, measure_grounded, parse_response, unavailable,
+)
 from app.integration.visibility_quality import measure_report_visibility
 from test_business_report_visibility import Exa, KEY, Records, doc, sample
 
@@ -82,6 +84,58 @@ class GroundedTests(unittest.TestCase):
         self.assertIsNone(model_only["target_appeared"])
         no_annotation = parse_response(response("1. Crow Point Inn — see https://crow.example.net.", []), **args)
         self.assertEqual(no_annotation["status"], "UNAVAILABLE")
+
+    def test_v3_bounded_typed_web_actions_preserve_citation_proof(self):
+        data = sample()
+        args = dict(query=data["queries"][0], identity=data["identity"], source_id="sample")
+        response = deepcopy(TRUSTED)
+        response["output"][0].update(id="ws_one", action={"type": "search"})
+        response["output"].insert(1, {"type": "web_search_call", "status": "completed",
+                                      "id": "ws_two", "action": {"type": "open_page"}})
+        self.assertEqual(parse_response(response, **args)["status"], "UNAVAILABLE")
+        row = parse_response(response, **args, web_action_limit=2)
+        self.assertEqual(row["target_position"], 2)
+        self.assertEqual(row["citations"], 2)
+        response["output"][1]["id"] = "ws_one"
+        self.assertEqual(parse_response(response, **args, web_action_limit=2)["status"], "UNAVAILABLE")
+        response["output"][1]["id"] = "ws_two"
+        response["output"][-1]["content"][0]["annotations"] = []
+        self.assertEqual(parse_response(response, **args, web_action_limit=2)["status"], "UNAVAILABLE")
+
+    def test_v3_saved_unavailable_two_action_checkpoint_settles_without_resend(self):
+        records, data = Records(), sample()
+        key = "outreach-v2:inv-saved:business-v3"
+        queries = data["queries"][:1]
+        query = queries[0]
+        with patch.dict(os.environ, {"GEO_OUTREACH_OPENAI_WEB_MODEL": "gpt-6-luna"}):
+            budget = OutreachProviderBudget(records, key)
+            budget.authorize_business_v3()
+            sequence = budget.reserve_model("gpt-6-luna", [{"content": query["text"]}], 1024,
+                                            grounded_query_id=query["id"], grounded_sequence=1)
+            record_id = _query_plan(records, key, queries, data["identity"]) + ":1"
+            saved = unavailable(query, "Previous observation had two web actions.",
+                                record_id=record_id, source_id=record_id, reservation_sequence=sequence,
+                                protocol="openai-grounded-discovery/v1", provider_response_id="resp_prior",
+                                model="gpt-6-luna", web_tool_calls=2,
+                                provider_usage={"input_tokens": 12971, "output_tokens": 308})
+            records.append("outreach_grounded_observation", saved)
+            with self.assertRaises(ProviderBudgetBlocked):
+                budget.settle_grounded_model(sequence, query["id"], {**saved, "web_tool_calls": 3})
+            for _ in range(2):
+                replay_budget = OutreachProviderBudget(records, key)
+                replay_budget.authorize_business_v3()
+                observations, reason = measure_grounded(
+                    queries, data["identity"], budget=replay_budget, store=records, job_key=key,
+                    provider_getter=lambda: self.fail("Settling persisted evidence must not call the provider"),
+                )
+                self.assertIsNone(reason)
+                self.assertEqual(observations, [saved])
+                self.assertFalse(replay_budget.has_unsettled_provider())
+            self.assertEqual(records.get_record(record_id), saved)
+            ledger = records.records("outreach_provider_budget")
+            self.assertEqual([row["event"] for row in ledger], ["reserve_model", "settle_model"])
+            self.assertEqual(ledger[-1]["actual_cost_usd"], 0.50)
+            self.assertEqual(ledger[-1]["web_tool_calls"], 2)
 
     def test_two_distinct_platforms_and_no_duplicate_requests(self):
         records, grounded = Records(), Provider()

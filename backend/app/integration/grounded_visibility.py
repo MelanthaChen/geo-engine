@@ -63,7 +63,20 @@ def unavailable(query, reason, **details):
     }
 
 
-def parse_response(response, *, query, identity, source_id):
+def _completed_web_evidence(tools, limit):
+    if not 1 <= len(tools) <= min(limit, 2) or any(_get(tool, "status") != "completed" for tool in tools):
+        return False
+    if len(tools) == 1:
+        return True
+    # Two provider records can describe a search and a follow-up action in one
+    # bounded request. Require typed, distinct records and actual search proof.
+    ids = [_get(tool, "id") for tool in tools]
+    kinds = [_get(_get(tool, "action"), "type") for tool in tools]
+    return (all(isinstance(value, str) and value for value in ids) and len(ids) == len(set(ids))
+            and "search" in kinds and all(kind in {"search", "open_page", "find_in_page"} for kind in kinds))
+
+
+def parse_response(response, *, query, identity, source_id, web_action_limit=1):
     # Only provider-annotated citations qualify, not model-written URLs or search results.
     from app.integration.visibility_quality import _host, _url
 
@@ -80,8 +93,8 @@ def parse_response(response, *, query, identity, source_id):
             "web_tool_calls": len(tools), "protocol": PROTOCOL}
     if (_get(response, "status") != "completed" or not isinstance(response_id, str) or not response_id
             or not isinstance(model, str) or not (model == MODEL or model.startswith(MODEL + "-"))
-            or len(tools) != 1 or _get(tools[0], "status") != "completed" or len(blocks) != 1):
-        return unavailable(query, "No complete, attributable response with one completed web search was returned.", **meta)
+            or not _completed_web_evidence(tools, web_action_limit) or len(blocks) != 1):
+        return unavailable(query, "No complete, attributable response with bounded completed web evidence was returned.", **meta)
     block = blocks[0]
     answer = _get(block, "text") or ""
     if not isinstance(answer, str) or not answer.strip() or len(answer) > 12_000:
@@ -204,7 +217,10 @@ def measure_grounded(queries, identity, *, budget, store, job_key, provider_gett
             observations.append(unavailable(query, "The provider request failed; billing outcome was not assumed.",
                                             source_id=source_id, protocol=PROTOCOL))
             return observations, "An attempted provider request did not return a usable response; no retry made."
-        observation = parse_response(response, query=query, identity=identity, source_id=source_id)
+        observation = parse_response(
+            response, query=query, identity=identity, source_id=source_id,
+            web_action_limit=budget.grounded_web_action_limit,
+        )
         usage = _get(response, "usage")
         observation.update(
             record_id=source_id, reservation_sequence=reserved,
