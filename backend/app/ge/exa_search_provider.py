@@ -37,7 +37,7 @@ class ExaSearchProvider:
         self.result_count = result_count or settings.EXA_SEARCH_RESULT_COUNT
         self.timeout_seconds = timeout_seconds
 
-    def search(self, query: str, top_k: int = 5) -> list[RetrievedDocument]:
+    def _result_rows(self, query: str, top_k: int):
         if not self.api_key:
             raise ExaRetrievalError("Exa Search API is not configured.")
 
@@ -84,9 +84,13 @@ class ExaSearchProvider:
                 "Exa Search returned an invalid JSON response."
             ) from exc
 
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise ExaRetrievalError("Exa Search did not return a result list.")
         rows = []
         request_id = payload.get("requestId")
-        for rank, item in enumerate(payload.get("results") or [], start=1):
+        for rank, item in enumerate(payload["results"], start=1):
+            if not isinstance(item, dict):
+                raise ExaRetrievalError("Exa Search returned a malformed result.")
             url = str(item.get("url") or "").strip()
             if not url:
                 continue
@@ -102,6 +106,21 @@ class ExaSearchProvider:
                     "author": item.get("author"),
                 },
             })
+        return rows[: min(top_k, self.result_count)], request_id
+
+    def search_placement(self, query: str, top_k: int = 10) -> tuple[list[RetrievedDocument], str | None]:
+        """Measure returned web-result positions without crawling result sites."""
+        rows, request_id = self._result_rows(query, top_k)
+        observed_at = datetime.now(timezone.utc)
+        return [
+            RetrievedDocument(rank=row["rank"], title=row["title"], url=row["url"], plain_text="",
+                              snippet=row["snippet"], retrieval_provider=self.provider_id,
+                              retrieved_at=observed_at, provider_metadata=row["provider_metadata"])
+            for row in rows
+        ], request_id
+
+    def search(self, query: str, top_k: int = 5) -> list[RetrievedDocument]:
+        rows, _ = self._result_rows(query, top_k)
         if not rows:
             raise ExaRetrievalError("Exa Search returned no web results for this query.")
 

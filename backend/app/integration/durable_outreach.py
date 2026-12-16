@@ -5,6 +5,8 @@ from datetime import datetime,timezone,timedelta
 from urllib.parse import urlparse
 from sqlalchemy import MetaData,Table,Column,String,Text,Integer,select,text
 
+from app.integration.discovery_evidence import QUALITY_VERSION, build_discovery_evidence
+
 metadata=MetaData()
 job_table=Table('outreach_research_jobs',metadata,
     Column('id',String,primary_key=True),Column('request_hash',String,nullable=False),Column('profile',Text,nullable=False),
@@ -189,10 +191,63 @@ def get_job(db,key):
     row=db.execute(select(job_table).where(job_table.c.id==key)).mappings().first()
     return public(row) if row else None
 
+def versioned_job_parent(key, profile):
+    """Require an explicit version selector and distinct invitation-bound key."""
+    version = profile.get("report_version")
+    if version is None and not key.endswith(f":{QUALITY_VERSION}"):
+        return None
+    invitation_id = profile.get("invitation_id")
+    if version != QUALITY_VERSION or not isinstance(invitation_id, str) or not invitation_id.startswith("inv-"):
+        raise ValueError("Unsupported versioned report request")
+    parent_key = f"outreach-v2:{invitation_id}"
+    if key != f"{parent_key}:{QUALITY_VERSION}" or invitation_id.endswith(f":{QUALITY_VERSION}"):
+        raise ValueError("Versioned report requires its exact invitation-specific key")
+    return parent_key
+
+
+def versioned_job_authorized(key, allowlist):
+    return allowlist == {key}
+
+
+def _matching_parent(db, parent_key, profile):
+    parent = db.execute(select(job_table).where(job_table.c.id == parent_key)).mappings().first()
+    if not parent or parent["status"] != "COMPLETED" or not parent["property_id"]:
+        raise ValueError("Versioned review requires an existing completed original Engine job")
+    old_profile = json.loads(parent["profile"])
+    requested = {name: value for name, value in profile.items() if name != "report_version"}
+    if encoded(requested) != encoded(old_profile):
+        raise ValueError("Versioned review must reuse the original immutable profile and consent")
+    return parent
+
+
+def _scoped_audit(db, prop, row, profile):
+    from app.models.website_audit import WebsiteAudit
+    from app.services.website_audit.audit_service import run_website_audit
+
+    website = profile["identity"]["website"]
+    prior = db.get(WebsiteAudit, row["audit_id"]) if row["audit_id"] else None
+    if (prior and prior.status == "completed" and prior.property_id == prop.id
+            and prior.base_url.rstrip("/") == website.rstrip("/")
+            and prior.pages and all(
+                (page.evidence_json or {}).get("discovery_policy") == "consent-scoped-public-v1"
+                for page in prior.pages
+            )):
+        return prior
+    return run_website_audit(db, prop, authorized_website=website, max_pages=10, sample_pages=10)
+
+
 def submit(db,key,profile):
     from app.integration.contracts import normalize_profile_import
     if not key.startswith('outreach-v2:inv-') or len(key)>180:raise ValueError('Invalid idempotency key')
-    normalized=normalize_profile_import(profile)
+    parent_key = versioned_job_parent(key, profile)
+    normalize_profile_import(profile)
+    if parent_key:
+        allowed = {value.strip() for value in os.environ.get("GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST", "").split(",") if value.strip()}
+        enabled = os.environ.get("GEO_OUTREACH_RESEARCH_ENABLED", "").strip().lower() == "true"
+        if not (enabled and versioned_job_authorized(key, allowed)
+                and authorized_single_job(parent_key, profile, enabled, parent_key)):
+            raise ValueError("Versioned research requires enabled execution, exact key approval and intact invitation consent")
+        _matching_parent(db, parent_key, profile)
     consent=profile.get('consent') or {};url=(profile.get('identity') or {}).get('website','')
     parsed=urlparse(url)
     if parsed.scheme!='https' or not parsed.hostname:raise ValueError('An authorized HTTPS website is required')
@@ -236,7 +291,13 @@ def advance(db,key):
             allowed_key=key if '*' in allowed_keys else next(iter(allowed_keys)) if len(allowed_keys)==1 else ''
             enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
             profile=json.loads(row['profile'])
-            if not authorized_single_job(key,profile,enabled,allowed_key):
+            parent_key = versioned_job_parent(key, profile)
+            if parent_key and not (enabled and versioned_job_authorized(key, allowed_keys)
+                                   and authorized_single_job(parent_key, profile, enabled, parent_key)):
+                update(db,key,status='BLOCKED_CONFIGURATION',
+                       error='Versioned research requires enabled execution, exact key approval and intact invitation consent')
+                return get_job(db,key)
+            if not parent_key and not authorized_single_job(key,profile,enabled,allowed_key):
                 consent=profile.get('consent') or {}
                 if not enabled:
                     reason='GEO research execution is disabled'
@@ -255,6 +316,30 @@ def advance(db,key):
                 update(db,key,status='BLOCKED_CONFIGURATION',error=reason);return get_job(db,key)
             store=DurableStore(db)
             update(db,key,status='RUNNING',error=None)
+            if parent_key:
+                parent = _matching_parent(db, parent_key, profile)
+                prop = db.get(Property, parent["property_id"])
+                if not prop:
+                    raise ResearchPipelineBlocked("The original authorized property is unavailable.")
+                audit = _scoped_audit(db, prop, row, profile)
+                update(db, key, property_id=prop.id, audit_id=audit.id)
+                evidence = build_discovery_evidence(profile, audit.pages)
+                from app.experiment.token_usage_profiler import OutreachProviderBudget
+                with OutreachProviderBudget(store, key):
+                    outcome = run_owner_research_pipeline(
+                        db, profile={**profile, "property_id": prop.id}, store_root=".unused",
+                        job_key=key, durable_store=store, audit_id=audit.id, opportunity_id=None,
+                        resume_incomplete=True, discovery_evidence=evidence, report_version=QUALITY_VERSION,
+                    )
+                if outcome.get("status") == "COMPLETED":
+                    result = outcome.get("result") or {}
+                    if result.get("report_version") != QUALITY_VERSION:
+                        raise ResearchPipelineBlocked("Versioned research result did not match the requested report version.")
+                    update(db, key, status="COMPLETED", result=encoded(result),
+                           experiment_id=outcome.get("experiment_id"), error=None)
+                else:
+                    update(db, key, status="RUNNING", experiment_id=outcome.get("experiment_id"))
+                return get_job(db, key)
             site_lock=int.from_bytes(hashlib.sha256(profile['identity']['website'].encode()).digest()[:8],'big',signed=True)
             guard.execute(text('SELECT pg_advisory_lock(:key)'),{'key':site_lock})
             try:

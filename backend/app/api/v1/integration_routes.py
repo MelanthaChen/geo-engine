@@ -131,6 +131,10 @@ async def get_research_result(
                 if record.get("source_profile_id")==source_profile_id
                 and (source_profile_version is None or
                      record.get("source_profile_version")==source_profile_version)]
+    if source_profile_version is None:
+        # Keep the unversioned lookup backward-compatible. Business v2 is
+        # explicitly retrieved by its suffixed source profile version.
+        matches = [record for record in matches if not record.get("report_version")]
     if not matches:
         raise HTTPException(status_code=404, detail="research result not found")
     result=max(matches,key=lambda record:str(record.get("exported_at") or ""))

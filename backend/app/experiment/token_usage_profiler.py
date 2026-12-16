@@ -302,7 +302,15 @@ class OutreachProviderBudget:
             # reservation. reserve_search will reuse that event idempotently.
         )
 
-    def reserve_search(self, provider_name: str):
+    def visibility_search_pending(self, sequence: int, query_id: str) -> bool:
+        _, _, _, reservations, settlements = self._load_ledger()
+        prior = reservations.get(sequence)
+        if not prior or prior.get("visibility_query_id") != query_id:
+            raise ProviderBudgetBlocked("Visibility checkpoint and search reservation do not match")
+        return sequence not in settlements
+
+    def reserve_search(self, provider_name: str, *, visibility_query_id: str | None = None,
+                       visibility_sequence: int | None = None):
         provider = provider_name.lower()
         if provider != "exa":
             raise ProviderBudgetBlocked("This durable job is restricted to Exa search requests")
@@ -312,7 +320,17 @@ class OutreachProviderBudget:
         sequence = len(reservations) + 1
         if sequence > self.MAX_SEARCH_REQUESTS:
             raise ProviderBudgetBlocked("This durable job has exhausted its three-request exact-job recovery allowance")
-        if sequence > 1:
+        visibility = visibility_query_id is not None
+        if visibility:
+            exact_job = os.environ.get("GEO_OUTREACH_VISIBILITY_JOB_KEY", "").strip()
+            if (not visibility_query_id or sequence != visibility_sequence or exact_job != self.job_key
+                    or not self.job_key.startswith("outreach-v2:inv-") or not self.job_key.endswith(":business-v2")
+                    or any(not row.get("visibility_query_id") or row["visibility_query_id"] == visibility_query_id
+                           for row in reservations.values())):
+                raise ProviderBudgetBlocked("New visibility searches require an exact versioned job and a unique planned query")
+        elif any(row.get("visibility_query_id") for row in reservations.values()):
+            raise ProviderBudgetBlocked("Legacy recovery and versioned discovery searches cannot share a provider budget")
+        elif sequence > 1:
             if not self.recovery_search_authorized():
                 raise ProviderBudgetBlocked("An additional search requires an exact-job recovery allowlist and fully reconciled prior searches")
             prior = reservations[sequence - 1]
@@ -335,6 +353,7 @@ class OutreachProviderBudget:
             "job_key": self.job_key, "provider": provider, "max_results": 10,
             "sequence": sequence,
             "worst_case_cost_usd": cost,
+            **({"visibility_query_id": visibility_query_id} if visibility else {}),
         })
         self._load_ledger()
 

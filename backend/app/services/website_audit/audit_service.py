@@ -31,17 +31,25 @@ def run_website_audit(
     max_pages: int | None = None,
     candidate_pages: int | None = None,
     sample_pages: int | None = None,
+    authorized_website: str | None = None,
 ) -> WebsiteAudit:
-    base_url = normalize_base_url(property_record.domain)
-    crawl_result = crawl_website(
-        property_record.domain,
-        max_pages=max_pages or settings.WEBSITE_AUDIT_MAX_PAGES,
-        candidate_pages=candidate_pages or settings.WEBSITE_AUDIT_CANDIDATE_PAGES,
-        sample_pages=sample_pages or settings.WEBSITE_AUDIT_SAMPLE_PAGES,
-    )
+    if authorized_website is not None:
+        from app.services.website_audit.public_site_crawl import crawl_scoped_website
+
+        base_url = normalize_base_url(authorized_website)
+        crawl_result = crawl_scoped_website(authorized_website, page_limit=max_pages or 10)
+    else:
+        base_url = normalize_base_url(property_record.domain)
+        crawl_result = crawl_website(
+            property_record.domain,
+            max_pages=max_pages or settings.WEBSITE_AUDIT_MAX_PAGES,
+            candidate_pages=candidate_pages or settings.WEBSITE_AUDIT_CANDIDATE_PAGES,
+            sample_pages=sample_pages or settings.WEBSITE_AUDIT_SAMPLE_PAGES,
+        )
     candidate_pages = extract_audit_pages(
         crawl_result.responses,
         browser_enabled=(
+            False if authorized_website is not None else
             settings.WEBSITE_AUDIT_BROWSER_FALLBACK_ENABLED
             if browser_fallback_enabled is None
             else browser_fallback_enabled
@@ -51,6 +59,17 @@ def run_website_audit(
         browser_fallback_limit=settings.WEBSITE_AUDIT_BROWSER_FALLBACK_LIMIT,
         shared_shell_browser_limit=sample_pages or settings.WEBSITE_AUDIT_SAMPLE_PAGES,
     )
+    if authorized_website is not None:
+        from bs4 import BeautifulSoup
+        from app.integration.discovery_evidence import business_facts
+        from app.services.website_audit.evidence import json_ld_payloads
+
+        html_by_url = {response.url: response.html for response in crawl_result.responses}
+        for page in candidate_pages:
+            if page.body_text and page.url in html_by_url:
+                payloads = json_ld_payloads(BeautifulSoup(html_by_url[page.url], "html.parser"))
+                page.evidence.setdefault("structured_data", {})["public_business_facts"] = business_facts(payloads)
+                page.evidence["discovery_policy"] = "consent-scoped-public-v1"
     crawl_result.coverage.candidate_extraction_successes = sum(
         page.status_code is not None
         and 200 <= page.status_code < 300
