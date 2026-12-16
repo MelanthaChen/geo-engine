@@ -174,6 +174,7 @@ def outreach_capabilities(authorization: str | None = Header(default=None)):
         'brave': bool(settings.BRAVE_SEARCH_API_KEY),
         'google': bool(settings.GOOGLE_SEARCH_API_KEY and settings.GOOGLE_SEARCH_ENGINE_ID),
     }.get(search_provider, False)
+    from app.integration.business_versions import BUSINESS_VERSIONS
     from app.integration.durable_outreach import versioned_measurement_configuration
 
     model_credentials = bool(settings.OPENAI_API_KEY)
@@ -182,6 +183,7 @@ def outreach_capabilities(authorization: str | None = Header(default=None)):
         'contract': 'outreach-durable/v1',
         'durable_jobs': True,
         'versioned_business_report_submit': True,
+        'business_report_versions': sorted(BUSINESS_VERSIONS),
         'versioned_business_report_providers': versioned_measurement_configuration(),
         'research_execution_enabled': enabled,
         'model_provider': 'openai',

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 REPORT_VERSION = "business-v2"
 BUSINESS_REPORT_VERSION = "business-v3"
+EXPERIMENT_REPORT_VERSION = "business-v3-experiment-v1"
 REPORT_SCHEMA = "geo-business-report/v2"
 MAX_QUERIES = 3
 TOP_K = 10
@@ -491,11 +492,23 @@ def _observation(query, documents, identity, source_id, request_id=None, *, top_
 
 
 def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, provider=None,
-                              grounded_provider=None, automatic_authorized: bool = False) -> dict:
+                              grounded_provider=None, automatic_authorized: bool = False,
+                              source_checkpoint=None, enable_new_work: bool = False) -> dict:
     """Run authorized recommendation and search providers against the same frozen discovery sample."""
     import os
     from app.integration.grounded_visibility import MODEL, measure_grounded
 
+    if automatic_authorized and job_key.endswith(f":{EXPERIMENT_REPORT_VERSION}"):
+        if not budget or not store or getattr(budget, "job_key", None) != job_key:
+            raise ValueError("No durable provider budget was bound to the authorized experimental job")
+        if source_checkpoint is not None:
+            from app.integration.evidence_recovery import recover_business_evidence
+            return recover_business_evidence(discovery, budget=budget, store=store, job_key=job_key,
+                source_checkpoint=source_checkpoint, provider=provider, grounded_provider=grounded_provider,
+                enable_new_work=enable_new_work)
+        from app.integration.semantic_research import run_business_research
+        return run_business_research(discovery, budget=budget, store=store, job_key=job_key,
+                                     provider=provider, grounded_provider=grounded_provider, trustworthy_adjudication=True)
     if automatic_authorized and job_key.endswith(f":{BUSINESS_REPORT_VERSION}"):
         if not budget or not store or getattr(budget, "job_key", None) != job_key:
             raise ValueError("No durable provider budget was bound to the authorized business job")
@@ -538,36 +551,45 @@ def measure_report_visibility(discovery: dict, *, budget, store, job_key: str, p
     return create_report_evidence(discovery, grounded + exa, reason=exa_reason, grounded_reason=grounded_reason)
 
 
-def _measure_exa(queries, identity, *, budget, store, job_key, provider):
-    if provider is None:
+def _measure_exa(queries, identity, *, budget, store, job_key, provider, inherited_observations=None,
+                 replay_only=False):
+    record_prefix = "outreach-visibility:" + _digest(job_key)[:24]
+    plan_id = record_prefix + ":plan"
+    if provider is None and not replay_only:
         from app.core.config import settings
         from app.ge.exa_search_provider import ExaSearchProvider
         if settings.SEARCH_PROVIDER != "exa" or not settings.EXA_API_KEY:
             return [], "The authorized Exa integration is not configured."
         provider = ExaSearchProvider()
-    if getattr(provider, "provider_id", None) != "exa" or not callable(getattr(provider, "search_placement", None)):
+    if not replay_only and (getattr(provider, "provider_id", None) != "exa"
+                            or not callable(getattr(provider, "search_placement", None))):
         return [], "The configured provider cannot return authorized placement observations."
-
     from app.experiment.token_usage_profiler import ProviderBudgetBlocked
 
-    top_k = min(TOP_K, int(getattr(provider, "result_count", TOP_K) or TOP_K))
-    if top_k < 1:
-        return [], "The configured Exa result limit is invalid."
-    record_prefix = "outreach-visibility:" + _digest(job_key)[:24]
-    plan_id = record_prefix + ":plan"
+    saved_plan = store.get_record(plan_id) if replay_only else None
+    top_k = (saved_plan or {}).get("top_k") if replay_only else min(
+        TOP_K, int(getattr(provider, "result_count", TOP_K) or TOP_K))
+    if type(top_k) is not int or not 1 <= top_k <= TOP_K:
+        return list((inherited_observations or {}).values()), "No valid saved Exa result limit is available."
     # Bind the request array to this exact run across worker retries and reject drift.
     plan = {"record_id": plan_id, "queries": queries, "website": _url(identity.get("website")),
             "schema_version": REPORT_SCHEMA, "top_k": top_k}
     previous = store.get_record(plan_id)
-    if previous is None:
+    if previous is None and not replay_only:
         store.append("outreach_visibility_plan", plan)
         previous = store.get_record(plan_id)
     if previous != plan:
-        return [], "The saved Exa measurement plan differs; previous results and budget were preserved."
+        return list((inherited_observations or {}).values()), "Saved Exa plan differs; historical results were preserved."
 
     observations, stop_reason = [], None
     for seq, query in enumerate(queries, 1):
         observation_id = f"{record_prefix}:{seq}"
+        prior = (inherited_observations or {}).get(query["id"])
+        if prior is not None:
+            if prior.get("query_id") != query["id"] or prior.get("status") != "MEASURED":
+                return observations, "Inherited Exa observation does not match the exact frozen query."
+            observations.append(prior)
+            continue
         existing = store.get_record(observation_id)
         if existing:
             if existing.get("query_id") != query["id"] or existing.get("platform_id") != "exa":
@@ -575,11 +597,13 @@ def _measure_exa(queries, identity, *, budget, store, job_key, provider):
                 break
             observations.append(existing)
             # An API result was persisted before settlement; reconciliation never reissues the call.
-            if budget.visibility_search_pending(seq, query["id"]):
+            if budget.visibility_search_pending(existing.get("reservation_sequence", seq), query["id"]):
                 budget.settle_search("exa", len(existing.get("results") or []))
             continue
+        if replay_only:
+            continue
         try:
-            budget.reserve_search("exa", visibility_query_id=query["id"], visibility_sequence=seq)
+            reservation = budget.reserve_search("exa", visibility_query_id=query["id"], visibility_sequence=seq) or seq
         except ProviderBudgetBlocked:
             stop_reason = "A budget limit or an unresolved prior request stopped measurement; no duplicate request was made."
             break
@@ -592,6 +616,7 @@ def _measure_exa(queries, identity, *, budget, store, job_key, provider):
             break
         observation = _observation(query, documents, identity, observation_id, request_id, top_k=top_k)
         observation["record_id"] = observation_id
+        observation["reservation_sequence"] = reservation
         if documents and not observation["results"]:
             observation.update(status="UNAVAILABLE", target_appeared=None, target_result_name_mentions=None,
                                reason="Exa returned rows, but none provided valid placement evidence.")

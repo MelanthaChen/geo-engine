@@ -167,26 +167,37 @@ def parse_response(response, *, query, identity, source_id, web_action_limit=1):
     }
 
 
-def _query_plan(store, job_key, queries, identity):
+def _query_plan(store, job_key, queries, identity, *, replay_only=False):
     prefix = "outreach-grounded:" + hashlib.sha256(job_key.encode()).hexdigest()[:24]
     ident = prefix + ":plan"
     plan = {"record_id": ident, "protocol": PROTOCOL, "model": MODEL, "queries": queries,
             "target_website": identity["website"], "top_k": TOP_K}
-    if store.get_record(ident) is None:
+    if store.get_record(ident) is None and not replay_only:
         store.append("outreach_grounded_plan", plan)
     return prefix if store.get_record(ident) == plan else None
 
 
-def measure_grounded(queries, identity, *, budget, store, job_key, provider_getter):
+def measure_grounded(queries, identity, *, budget, store, job_key, provider_getter,
+                     inherited_observations=None, replay_only=False):
     """Bind each cost reservation to an immutable query and never resubmit an uncertain call."""
     from app.experiment.token_usage_profiler import ProviderBudgetBlocked
 
-    prefix = _query_plan(store, job_key, queries, identity)
+    prefix = _query_plan(store, job_key, queries, identity, replay_only=replay_only)
     if prefix is None:
-        return [], "Saved grounded measurement plan differs; existing evidence was preserved."
+        return list((inherited_observations or {}).values()), (
+            "No matching releasable grounded checkpoint; historical evidence was preserved."
+        )
     observations, reason = [], None
     for sequence, query in enumerate(queries, start=1):
         source_id = f"{prefix}:{sequence}"
+        prior = (inherited_observations or {}).get(query["id"])
+        if prior is not None:
+            if prior.get("query_id") != query["id"] or prior.get("status") != "MEASURED":
+                return observations, "Inherited grounded observation does not match the exact frozen query."
+            # Reused records belong to the earlier ledger, never settle them
+            # against a newly assigned reservation number.
+            observations.append(prior)
+            continue
         saved = store.get_record(source_id)
         if saved:
             if saved.get("query_id") != query["id"] or saved.get("protocol") != PROTOCOL:
@@ -198,6 +209,8 @@ def measure_grounded(queries, identity, *, budget, store, job_key, provider_gett
                     budget.settle_grounded_model(reservation, query["id"], saved)
             except ProviderBudgetBlocked:
                 return observations, "A saved response exists, but provider usage could not be reconciled."
+            continue
+        if replay_only:
             continue
         try:
             provider = provider_getter()
@@ -262,3 +275,188 @@ def grounded_competitors(observations):
                 "limitation": "Excerpt is model answer text with provider citations, not an independent website audit.",
             })
     return results[:12]
+
+
+# Post-hoc identity resolution is a distinct, immutable derived record. Never
+# reinterpret a failed measurement as absence or fetch speculative businesses.
+ADJUDICATION_PROTOCOL = "grounded-entity-adjudication/v1"
+_ADDRESS_ALIASES = {
+    "rd": "road", "st": "street", "ave": "avenue", "blvd": "boulevard",
+    "dr": "drive", "ln": "lane", "ct": "court", "cir": "circle",
+    "pl": "place", "pkwy": "parkway", "hwy": "highway", "trl": "trail",
+}
+_US_STATES = dict(item.split(":", 1) for item in (
+    "al:alabama|ak:alaska|az:arizona|ar:arkansas|ca:california|co:colorado|ct:connecticut|de:delaware|dc:district of columbia|"
+    "fl:florida|ga:georgia|hi:hawaii|id:idaho|il:illinois|in:indiana|ia:iowa|ks:kansas|ky:kentucky|la:louisiana|"
+    "me:maine|md:maryland|ma:massachusetts|mi:michigan|mn:minnesota|ms:mississippi|mo:missouri|mt:montana|"
+    "ne:nebraska|nv:nevada|nh:new hampshire|nj:new jersey|nm:new mexico|ny:new york|nc:north carolina|"
+    "nd:north dakota|oh:ohio|ok:oklahoma|or:oregon|pa:pennsylvania|ri:rhode island|sc:south carolina|sd:south dakota|"
+    "tn:tennessee|tx:texas|ut:utah|vt:vermont|va:virginia|wa:washington|wv:west virginia|wi:wisconsin|wy:wyoming"
+).split("|"))
+
+
+def _address_phrase(value):
+    return " ".join(_ADDRESS_ALIASES.get(word, _US_STATES.get(word, word)) for word in _phrase(value).split())
+
+
+def _listing_snapshot(page_url):
+    """Fetch only a provider-cited HTTPS page using the existing scoped fetcher."""
+    from bs4 import BeautifulSoup
+    from urllib.parse import urljoin
+    from app.services.website_audit.business_content import extract_business_content
+    from app.services.website_audit.public_site_crawl import crawl_scoped_website
+
+    captures = crawl_scoped_website(page_url, page_limit=1, timeout_seconds=7)
+    for capture in captures.responses:
+        if getattr(capture, "status_code", None) != 200:
+            continue
+        dom = BeautifulSoup(capture.html, "html.parser")
+        content = extract_business_content(capture.html, url=capture.url)
+        main = dom.find("main") or dom.find(attrs={"role": "main"}) or dom.find("article")
+        if not main:
+            continue
+        for tag in main.select("header, footer, nav, aside, script, style, template"):
+            tag.decompose()
+        labels = [tag.get_text(" ", strip=True) for tag in main.find_all(("h1", "h2"))][:8]
+        links = [urljoin(capture.url, str(link["href"])) for link in main.find_all("a", href=True)][:120]
+        return {
+            "url": capture.url, "title": content.get("title"), "labels": labels,
+            "text": main.get_text(" ", strip=True)[:22_000], "links": links,
+            "captured_at": getattr(capture, "captured_at", None) or datetime.now(timezone.utc).isoformat(),
+            "structured_facts": content.get("public_business_facts") or [],
+        }
+    return None
+
+
+def _verified_entity(citation, snapshot, identity, source_id, proof_id):
+    from app.integration.visibility_quality import _host, _url
+
+    official = _url(identity.get("website"))
+    cited = _url(citation.get("url"))
+    verified_name, verified_address = identity.get("business_name") or "", identity.get("address") or ""
+    location, captured = identity.get("location") or "", (snapshot or {}).get("captured_at")
+    locality = str(location).split(",")[0]
+    if not isinstance(snapshot, dict) or not _host(official) or not locality or not captured:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(captured).replace("Z", "+00:00"))
+        if not stamp.tzinfo:
+            return None
+    except (ValueError, TypeError):
+        return None
+    landing = _url(snapshot.get("url"))
+    if (not cited or not landing or landing.rstrip("/") != cited.rstrip("/")
+            or not landing.startswith("https://") or _host(landing) == _host(official)
+            or not verified_name or not verified_address):
+        return None
+    wanted = _address_phrase(verified_address)
+    if not re.search(r"\b\d+\b", wanted) or not re.search(r"\b\d{5}(?: \d{4})?\b", wanted):
+        return None
+    title = str(snapshot.get("title") or "")
+    labels = [str(value) for value in snapshot.get("labels") or [] if isinstance(value, str)]
+    main = str(snapshot.get("text") or "")
+    title_match = bool(_occurrences(verified_name, title) or any(_occurrences(verified_name, label) for label in labels))
+    in_address = f" {wanted} " in f" {_address_phrase(main)} "
+    has_geography = bool(_occurrences(locality, main))
+    href = next((_url(link) for link in snapshot.get("links") or [] if _host(link) == _host(official)), None)
+    structured = [fact for fact in snapshot.get("structured_facts") or [] if isinstance(fact, dict)]
+    exact_structured = any(
+        _same_name(fact.get("name"), verified_name)
+        and f" {wanted} " in f" {_address_phrase(' '.join(str(fact.get(field) or '') for field in ('street','locality','region','postal_code')))} "
+        and _host(fact.get("url")) == _host(official)
+        for fact in structured
+    )
+    if not (title_match and in_address and has_geography and href) and not exact_structured:
+        return None
+    return {
+        "id": proof_id, "url": landing, "observed_name": verified_name, "observed_address": verified_address,
+        "observed_locality": locality, "official_website": href or official, "captured_at": stamp.isoformat(),
+        "content_sha256": hashlib.sha256(main.encode()).hexdigest(),
+        "source_observation_id": source_id, "citation_id": citation.get("id"),
+        "verification": "INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK",
+        "name_evidence": next((label for label in labels if _occurrences(verified_name, label)), title)[:240],
+    }
+
+
+def _independent_proof(citation, identity, source_id, *, store, job_key, citation_fetcher):
+    from app.integration.visibility_quality import _url
+
+    url = _url(citation.get("url"))
+    if not url.startswith("https://"):
+        return None
+    bind = {"protocol": ADJUDICATION_PROTOCOL, "source_observation_id": source_id,
+            "citation_id": citation.get("id"), "url": url,
+            "identity_sha256": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()}
+    proof_id = "outreach-entity-proof:" + hashlib.sha256(
+        json.dumps([job_key, bind], sort_keys=True).encode()
+    ).hexdigest()[:32]
+    saved = store.get_record(proof_id)
+    if saved is not None:
+        return saved.get("evidence") if saved.get("binding") == bind else None
+    try:
+        snapshot = (citation_fetcher or _listing_snapshot)(url)
+        evidence = _verified_entity(citation, snapshot, identity, source_id, proof_id)
+    except (ValueError, TypeError, OSError, TimeoutError):
+        evidence = None
+    saved = {"record_id": proof_id, "binding": bind, "evidence": evidence}
+    store.append("outreach_entity_proof", saved)
+    if store.get_record(proof_id) != saved:
+        raise ValueError("Entity proof could not be saved against its exact observation")
+    return evidence
+
+
+def adjudicate_archived_observation(observation, identity, *, store, job_key, sampled=True,
+                                   citation_fetcher=None):
+    """Preserve the captured response; expose bounded additional evidence when independently verified."""
+    from copy import deepcopy
+    from app.integration.visibility_quality import _host
+
+    row = deepcopy(observation)
+    row["adjudication_protocol"] = ADJUDICATION_PROTOCOL
+    row["source_observation_id"] = row.get("source_id")
+    state = "UNRESOLVED"
+    row["identity_evidence"] = []
+    if row.get("status") != "MEASURED":
+        row["target_resolution"] = "FAILED" if sampled else "UNSAMPLED"
+        return row
+    if row.get("target_appeared") is True:
+        row["target_resolution"] = "VERIFIED_PRESENT"
+        return row
+    entries = row.get("recommendation_entries") or []
+    citations = [citation for citation in row.get("citation_evidence") or []
+                 if isinstance(citation, dict) and citation.get("id")]
+    target_name = identity.get("business_name")
+    suspect = [entry for entry in entries if _same_name(entry.get("name"), target_name)]
+    if row.get("target_appeared") is False and not suspect:
+        row["target_resolution"] = "VERIFIED_ABSENT"
+        return row
+    # Only independently check exact same-name entries. A citation attached to
+    # a different line, a changed name, or a bare domain cannot resolve it.
+    if (identity.get("status") == "VERIFIED" and len(suspect) == 1
+            and isinstance(row.get("source_id"), str) and row["source_id"]):
+        entry = suspect[0]
+        first_party = _host(identity.get("website"))
+        refs = set(entry.get("evidence_ids") or [])
+        matched = []
+        for citation in [item for item in citations if item["id"] in refs
+                         and _host(item.get("url")) and _host(item.get("url")) != first_party][:2]:
+            proof = _independent_proof(citation, identity, row["source_id"], store=store,
+                                       job_key=job_key, citation_fetcher=citation_fetcher)
+            if proof:
+                matched.append(proof)
+        if matched:
+            entry["is_target"] = True
+            entry["identity_resolution"] = {
+                "basis": "CORROBORATED_THIRD_PARTY_ENTITY",
+                "evidence_ids": [item["id"] for item in matched],
+            }
+            row.update({
+                "target_appeared": True, "target_recommended": True,
+                "target_position": entry["position"], "mentions": _occurrences(target_name, entry.get("name")),
+                "identity_evidence": matched, "reason": None,
+            })
+            state = "VERIFIED_PRESENT"
+    if state != "VERIFIED_PRESENT":
+        row.update(target_appeared=None, target_recommended=None, target_position=None, mentions=None)
+    row["target_resolution"] = state
+    return row

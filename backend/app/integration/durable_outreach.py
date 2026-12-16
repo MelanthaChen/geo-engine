@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib,json,os,re
 from datetime import datetime,timezone,timedelta
 from urllib.parse import urlparse
-from sqlalchemy import MetaData,Table,Column,String,Text,Integer,func,select,text
+from sqlalchemy import MetaData,Table,Column,String,Text,Integer,func,or_,select,text
 
+from app.integration.business_versions import (
+    BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, LEGACY_BUSINESS_VERSION,
+)
 from app.integration.discovery_evidence import build_discovery_evidence
 
 QUALITY_VERSION = "business-v2"  # Keep historical version keys stable.
-BUSINESS_V3 = "business-v3"
+BUSINESS_V3 = LEGACY_BUSINESS_VERSION
 BUSINESS_ADMISSION_LOCK = 1967223403
 
 metadata=MetaData()
@@ -246,12 +249,13 @@ def _matching_parent(db, parent_key, profile):
 
 def _v3_base_key(key, profile):
     invitation = profile.get("invitation_id")
-    if (profile.get("report_version") != BUSINESS_V3
+    version = profile.get("report_version")
+    if (not isinstance(version, str) or version not in BUSINESS_VERSIONS
             or not isinstance(invitation, str)
             or not re.fullmatch(r"inv-[A-Za-z0-9_-]{1,135}", invitation)):
         raise ValueError("A consent-bound business-v3 invitation is required")
     base = "outreach-v2:" + invitation
-    if key != f"{base}:{BUSINESS_V3}" or len(key) > 180:
+    if key != f"{base}:{version}" or len(key) > 180:
         raise ValueError("Business research requires the exact invitation-specific v3 key")
     return base
 
@@ -293,8 +297,11 @@ def _admit_v3(db, key, profile, *, mode):
             if current["request_hash"] != digest:
                 raise ValueError("This versioned key was already bound to a different profile or admission mode")
             return public(current)
-        if mode == "routine" and db.scalar(select(job_table.c.id).where(job_table.c.id == base)):
-            raise ValueError("Existing legacy research must be preserved and explicitly versioned")
+        if mode == "routine":
+            other_versions = {base, f"{base}:{QUALITY_VERSION}",
+                              *(f"{base}:{item}" for item in BUSINESS_VERSIONS)} - {key}
+            if db.scalar(select(job_table.c.id).where(job_table.c.id.in_(other_versions)).limit(1)):
+                raise ValueError("Existing legacy research must be preserved and explicitly versioned")
         try:
             cap = int(os.environ.get("GEO_OUTREACH_BUSINESS_DAILY_RUNS", "3"))
         except ValueError as exc:
@@ -303,7 +310,7 @@ def _admit_v3(db, key, profile, *, mode):
             raise ValueError("The daily business research admission limit must be between one and ten")
         midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         accepted = db.scalar(select(func.count()).select_from(job_table).where(
-            job_table.c.id.endswith(":" + BUSINESS_V3, autoescape=True),
+            or_(*(job_table.c.id.endswith(":" + item, autoescape=True) for item in BUSINESS_VERSIONS)),
             job_table.c.created_at >= midnight))
         if accepted >= cap:
             raise ValueError("The configured daily business research admission limit has been reached")
@@ -318,7 +325,7 @@ def _admit_v3(db, key, profile, *, mode):
 
 def submit_business(db, key, profile):
     """Normal consent-bound admission; no legacy job or per-company switch."""
-    if "_business_admission" in profile:
+    if {"_business_admission", "_source_checkpoint"} & profile.keys():
         raise ValueError("Admission mode is server-controlled")
     return _admit_v3(db, key, profile, mode="routine")
 
@@ -331,8 +338,13 @@ def submit_versioned(db, key, binding):
         for name in required
     ):
         raise ValueError("An exact invitation, submission, profile, website and report version are required")
-    v3 = binding.get("report_version") == BUSINESS_V3
+    version = binding["report_version"]
+    v3 = version in BUSINESS_VERSIONS
     parent_key = _v3_base_key(key, binding) if v3 else versioned_job_parent(key, binding)
+    if version == EXPERIMENT_BUSINESS_VERSION:
+        # Only allowed on the exact, completed earlier v3 checkpoint. Normal new
+        # consent-bound registrations enter the experimental version directly.
+        parent_key = f"{parent_key}:{LEGACY_BUSINESS_VERSION}"
     if not parent_key or len(key) > 180:
         raise ValueError("A distinct, supported versioned Engine key is required")
     if not v3 and not versioned_job_authorized(key):
@@ -340,7 +352,7 @@ def submit_versioned(db, key, binding):
     parent = _completed_parent(db, parent_key)
     prior = json.loads(parent["profile"])
     prior_binding = {
-        "report_version": BUSINESS_V3 if v3 else QUALITY_VERSION,
+        "report_version": version if v3 else QUALITY_VERSION,
         "invitation_id": prior.get("invitation_id"),
         "submission_id": (prior.get("consent") or {}).get("submission_id"),
         "profile_id": prior.get("profile_id") or prior.get("source_profile_id"),
@@ -350,7 +362,8 @@ def submit_versioned(db, key, binding):
         raise ValueError("Versioned request does not match its original invitation, consent, and website")
     # Only a selector is added. The original record is read, never updated.
     if v3:
-        return _admit_v3(db, key, {**prior, "report_version": BUSINESS_V3}, mode="controlled")
+        profile = {k: v for k, v in prior.items() if k not in {"_business_admission", "_source_checkpoint"}}
+        return _admit_v3(db, key, {**profile, "report_version": version}, mode="controlled")
     return submit(db, key, {**prior, "report_version": QUALITY_VERSION})
 
 
@@ -443,18 +456,31 @@ def advance(db,key):
             allowed_key=key if '*' in allowed_keys else next(iter(allowed_keys)) if len(allowed_keys)==1 else ''
             enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
             profile=json.loads(row['profile'])
-            if profile.get("report_version") == BUSINESS_V3:
+            version = profile.get("report_version")
+            if isinstance(version, str) and version in BUSINESS_VERSIONS:
                 try:
                     base = _validate_v3_profile(key, profile)
                     mode = profile.get("_business_admission")
                     if mode not in {"routine", "controlled"}:
                         raise ValueError("Missing durable business admission")
-                    parent = _completed_parent(db, base) if mode == "controlled" else None
+                    parent_key = (f"{base}:{LEGACY_BUSINESS_VERSION}"
+                                  if version == EXPERIMENT_BUSINESS_VERSION else base)
+                    parent = _completed_parent(db, parent_key) if mode == "controlled" else None
+                    source_checkpoint = None
                     if parent:
-                        previous = json.loads(parent["profile"])
-                        requested = {k:v for k,v in profile.items() if k not in {"_business_admission", "report_version"}}
+                        excluded = {"_business_admission", "_source_checkpoint", "report_version"}
+                        previous = {k: v for k, v in json.loads(parent["profile"]).items() if k not in excluded}
+                        requested = {k: v for k, v in profile.items() if k not in excluded}
                         if encoded(requested) != encoded(previous):
                             raise ValueError("The controlled research binding no longer matches the original job")
+                        if version == EXPERIMENT_BUSINESS_VERSION:
+                            source_result = json.loads(parent["result"]) if parent["result"] else None
+                            if (not parent["audit_id"] or not isinstance(source_result, dict)
+                                    or source_result.get("report_version") != LEGACY_BUSINESS_VERSION
+                                    or not isinstance(source_result.get("report_evidence"), dict)):
+                                raise ValueError("The original experiment input checkpoint is unavailable")
+                            source_checkpoint = {"job_key": parent_key, "result": source_result,
+                                                 "audit_id": parent["audit_id"]}
                 except ValueError as exc:
                     update(db, key, status="BLOCKED_CONFIGURATION", error=str(exc)[:350])
                     return get_job(db, key)
@@ -475,24 +501,41 @@ def advance(db,key):
                 if not prop:
                     raise ResearchPipelineBlocked("The consent-bound property is unavailable")
                 update(db, key, status="RUNNING", property_id=property_id, error=None)
-                audit = _scoped_audit(db, prop, row, profile, v3=True,
-                                      historical_key=f"{base}:{QUALITY_VERSION}" if parent else None)
+                if source_checkpoint is not None:
+                    # Never refresh a successful crawl for a checkpointed run;
+                    # the original source and query contexts must not drift.
+                    if row["audit_id"] not in (None, source_checkpoint["audit_id"]):
+                        raise ResearchPipelineBlocked("The active experiment audit differs from its frozen source")
+                    audit = db.get(WebsiteAudit, source_checkpoint["audit_id"])
+                    if (audit is None or audit.status != "completed" or audit.property_id != property_id
+                            or audit.base_url.rstrip("/") != profile["identity"]["website"].rstrip("/")):
+                        raise ResearchPipelineBlocked("The source audit cannot be reused without changing the frozen evidence")
+                else:
+                    audit = _scoped_audit(db, prop, row, profile, v3=True,
+                                          historical_key=f"{base}:{QUALITY_VERSION}" if parent else None)
                 update(db, key, audit_id=audit.id)
                 evidence = build_discovery_evidence(profile, audit.pages, crawl_note=audit.error_message)
                 from app.experiment.token_usage_profiler import OutreachProviderBudget
-                with OutreachProviderBudget(store, key):
+                with OutreachProviderBudget(store, key) as active_budget:
+                    if source_checkpoint is not None:
+                        active_budget.inherit_business_checkpoint(source_checkpoint["job_key"])
                     outcome = run_owner_research_pipeline(
                         db, profile={**profile, "property_id": property_id}, store_root=".unused",
                         job_key=key, durable_store=store, audit_id=audit.id, opportunity_id=None,
                         resume_incomplete=True, discovery_evidence=evidence,
-                        report_version=BUSINESS_V3, automatic_authorized=True,
+                        report_version=version, automatic_authorized=True,
+                        **({"source_checkpoint": source_checkpoint} if source_checkpoint else {}),
                     )
                 phase = outcome.get("status")
                 if phase == "COMPLETED":
                     result = outcome.get("result")
-                    if not isinstance(result, dict) or result.get("report_version") != BUSINESS_V3:
+                    if not isinstance(result, dict) or result.get("report_version") != version:
                         raise ResearchPipelineBlocked("The persisted result does not match the v3 business job")
-                    update(db, key, status="COMPLETED", result=encoded(result), error=None)
+                    experiment_id = outcome.get("experiment_id")
+                    if experiment_id is not None and (type(experiment_id) is not int or experiment_id <= 0):
+                        raise ResearchPipelineBlocked("The experiment checkpoint reference is invalid")
+                    update(db, key, status="COMPLETED", result=encoded(result), error=None,
+                           experiment_id=experiment_id)
                 elif phase in {"BLOCKED_CONFIGURATION", "RETRY_PENDING"}:
                     update(db, key, status=phase, error=str(outcome.get("error") or
                            "Research paused; existing checkpoints were preserved")[:350])

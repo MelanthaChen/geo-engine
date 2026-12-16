@@ -2,12 +2,18 @@ import csv
 import hashlib
 import json
 import os
+import re
 import statistics
 import uuid
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
+
+from app.integration.business_versions import (
+    EXPERIMENT_BUSINESS_VERSION, LEGACY_BUSINESS_VERSION,
+    is_experiment_business_job, is_supported_business_job,
+)
 
 
 # USD per 1M tokens; standard model rates verified against the official API
@@ -71,6 +77,13 @@ class OutreachProviderBudget:
     # Keep the per-job monetary limit fixed while allowing one extra bounded
     # call for an exact-job resume after malformed model output.
     MAX_MODEL_CALLS = 6
+    MAX_EXPERIMENT_SAMPLES = 8  # Two frozen queries, two arms, two samples per arm.
+    MAX_EXPERIMENT_BUSINESS_MODEL_CALLS = 13  # 3 web + 2 semantic + 8 controlled samples.
+    MAX_GROUNDED_INPUT_TOKENS = 1_050_000
+    GROUNDED_WEB_COST_PER_ACTION_USD = Decimal("0.01")
+    # Envelopes used for this version: 1,050,000 * $0.125 / 1M +
+    # up to two $0.01 web actions + 1024 * $0.50 / 1M < $0.16.
+    EXPERIMENT_REVISION_GROUNDED_RESERVATION_USD = 0.16
     MAX_INPUT_BYTES_PER_CALL = 48000
     MAX_INPUT_TOKENS_PER_CALL = MAX_INPUT_BYTES_PER_CALL
     MAX_OUTPUT_TOKENS_PER_CALL = 1024
@@ -94,12 +107,13 @@ class OutreachProviderBudget:
         self.search_reserved = False
         self.search_settled = False
         self._business_v3_authorized = False
+        self._inherited_provider_summary = None
         self._business_v3_cost_cap = self.MAX_CUMULATIVE_COST_USD
         self._load_ledger()
 
     def authorize_business_v3(self):
         """Called only by the trusted Engine pipeline after durable admission."""
-        if not self.job_key.startswith("outreach-v2:inv-") or not self.job_key.endswith(":business-v3"):
+        if not is_supported_business_job(self.job_key):
             raise ProviderBudgetBlocked("Automatic visibility requires a versioned approved business job")
         cap = self._decimal(os.environ.get("GEO_OUTREACH_BUSINESS_V3_BUDGET_USD", "2.00"), "business job cap")
         if not 0 < cap <= self.MAX_CUMULATIVE_COST_USD:
@@ -107,8 +121,24 @@ class OutreachProviderBudget:
         self._business_v3_authorized = True
         self._business_v3_cost_cap = cap
 
+    @property
+    def model_call_limit(self) -> int:
+        return (self.MAX_EXPERIMENT_BUSINESS_MODEL_CALLS
+                if is_experiment_business_job(self.job_key) else self.MAX_MODEL_CALLS)
+
+    def inherit_business_checkpoint(self, source_key: str):
+        """Carry settled history into this revision's existing dollar ceiling."""
+        if (not is_experiment_business_job(self.job_key)
+                or source_key != self.job_key.removesuffix(":" + EXPERIMENT_BUSINESS_VERSION)
+                + ":" + LEGACY_BUSINESS_VERSION):
+            raise ProviderBudgetBlocked("The inherited spend is not bound to this invitation revision")
+        source = OutreachProviderBudget(self.store, source_key)
+        if source.has_unsettled_provider():
+            raise ProviderBudgetBlocked("The earlier version has unresolved provider usage")
+        self._inherited_provider_summary = source.public_spending_summary()
+
     def _visibility_authorized(self):
-        if self.job_key.endswith(":business-v3"):
+        if is_supported_business_job(self.job_key):
             return self._business_v3_authorized
         return (self.job_key.startswith("outreach-v2:inv-") and self.job_key.endswith(":business-v2")
                 and os.environ.get("GEO_OUTREACH_VISIBILITY_JOB_KEY", "").strip() == self.job_key)
@@ -236,8 +266,13 @@ class OutreachProviderBudget:
                     raise ProviderBudgetBlocked("Search settlement exceeds its reservation")
         if set(model_settlements) - set(model_reservations):
             raise ProviderBudgetBlocked("Model settlement has no matching reservation")
-        if len(model_reservations) > self.MAX_MODEL_CALLS:
-            raise ProviderBudgetBlocked(f"Provider ledger exceeds the {self.MAX_MODEL_CALLS} model-call allowance")
+        if len(model_reservations) > self.model_call_limit:
+            raise ProviderBudgetBlocked(f"Provider ledger exceeds the {self.model_call_limit} model-call allowance")
+        samples = [r["experiment_sample"] for r in model_reservations.values() if "experiment_sample" in r]
+        if (any(not isinstance(s, str) or not re.fullmatch(r"[0-9a-f]{64}", s) for s in samples)
+                or len(samples) > self.MAX_EXPERIMENT_SAMPLES or len(samples) != len(set(samples))
+                or (samples and not is_experiment_business_job(self.job_key))):
+            raise ProviderBudgetBlocked("The experiment sample ledger is invalid")
         for sequence, settlement in model_settlements.items():
             reservation = model_reservations[sequence]
             actual, reserved = settlement.get("model"), reservation.get("model")
@@ -248,6 +283,8 @@ class OutreachProviderBudget:
             reserved_cost = self._decimal(reservation.get("worst_case_cost_usd"), "model reservation")
             if settled_cost > reserved_cost:
                 raise ProviderBudgetBlocked("Model settlement exceeds its reservation")
+            if reservation.get("experiment_sample") != settlement.get("experiment_sample"):
+                raise ProviderBudgetBlocked("The settled sample does not match its experimental reservation")
         self.reservations = [model_reservations[key] for key in sorted(model_reservations)]
         self.settlements = model_settlements
         self.search_reserved = bool(search_reservations)
@@ -266,7 +303,8 @@ class OutreachProviderBudget:
     @property
     def committed_and_reserved_cost(self):
         _, reservations, settlements, search_reservations, search_settlements = self._load_ledger()
-        total = Decimal("0")
+        inherited = self._inherited_provider_summary or {}
+        total = self._decimal(inherited.get("reserved_or_accounted_usd", 0), "inherited business spend")
         for sequence, reservation in search_reservations.items():
             settlement = search_settlements.get(sequence)
             if settlement is None:
@@ -305,10 +343,12 @@ class OutreachProviderBudget:
                            "estimated_usd_by_known_usage": round(sum(float(s["actual_cost_usd"])
                                                                     for s in search_done.values()), 6)},
         }
-        for surface, kind in (("openai_semantic", "business_stage"), ("openai_web_recommendations", "grounded_query_id")):
+        for surface, kind in (("openai_semantic", "business_stage"),
+                              ("openai_web_recommendations", "grounded_query_id"),
+                              ("openai_controlled_experiment", "experiment_sample")):
             reserved = {key for key, record in model.items() if record.get(kind)}
             known = [row for key, row in model_done.items() if key in reserved]
-            estimate = (sum(float(row["actual_cost_usd"]) for row in known) if kind == "business_stage" else
+            estimate = (sum(float(row["actual_cost_usd"]) for row in known) if kind != "grounded_query_id" else
                         sum(int(row.get("web_tool_calls") or 0) * .01
                             + (int(row.get("prompt_tokens") or 0) * max(rates["input"], rates["cache_write"])
                                + int(row.get("completion_tokens") or 0) * rates["output"]) / 1_000_000 for row in known))
@@ -318,7 +358,14 @@ class OutreachProviderBudget:
                 "input_tokens": sum(int(row.get("prompt_tokens") or 0) for row in known),
                 "output_tokens": sum(int(row.get("completion_tokens") or 0) for row in known),
             }
+        inherited = self._inherited_provider_summary
+        if inherited:
+            for surface, fields in inherited["surfaces"].items():
+                for field, count in fields.items():
+                    by_surface[surface][field] = round(by_surface[surface].get(field, 0) + count, 6)
         return {"currency": "USD", "surfaces": by_surface,
+                "reused_earlier_checkpoint": inherited is not None,
+                "inherited_accounted_usd": inherited["reserved_or_accounted_usd"] if inherited else 0,
                 "estimated_usd_by_known_usage": round(sum(row["estimated_usd_by_known_usage"]
                                                            for row in by_surface.values()), 6),
                 "reserved_or_accounted_usd": round(self.committed_and_reserved_cost, 6),
@@ -371,8 +418,15 @@ class OutreachProviderBudget:
         if sequence > self.MAX_SEARCH_REQUESTS:
             raise ProviderBudgetBlocked("This durable job has exhausted its three-request exact-job recovery allowance")
         visibility = visibility_query_id is not None
+        if is_experiment_business_job(self.job_key) and not visibility:
+            raise ProviderBudgetBlocked("Experimental business retrieval requires a frozen visibility query")
         if visibility:
-            if (not visibility_query_id or sequence != visibility_sequence or not self._visibility_authorized()
+            revision = is_experiment_business_job(self.job_key)
+            slots = {r.get("visibility_sequence", r.get("sequence")) for r in reservations.values()}
+            if (not visibility_query_id or type(visibility_sequence) is not int
+                    or not 1 <= visibility_sequence <= self.MAX_SEARCH_REQUESTS
+                    or (not revision and sequence != visibility_sequence)
+                    or visibility_sequence in slots or not self._visibility_authorized()
                     or self.has_unsettled_model()
                     or any(not row.get("visibility_query_id") or row["visibility_query_id"] == visibility_query_id
                            for row in reservations.values())):
@@ -402,9 +456,12 @@ class OutreachProviderBudget:
             "job_key": self.job_key, "provider": provider, "max_results": 10,
             "sequence": sequence,
             "worst_case_cost_usd": cost,
-            **({"visibility_query_id": visibility_query_id} if visibility else {}),
+            **({"visibility_query_id": visibility_query_id, "visibility_sequence": visibility_sequence}
+               if visibility and is_experiment_business_job(self.job_key)
+               else {"visibility_query_id": visibility_query_id} if visibility else {}),
         })
         self._load_ledger()
+        return sequence
 
     def settle_search(self, provider_name: str, returned_documents: int):
         provider = provider_name.lower()
@@ -426,16 +483,20 @@ class OutreachProviderBudget:
 
     def reserve_model(self, model: str, messages: list[dict], max_output_tokens: int, *,
                       grounded_query_id: str | None = None, grounded_sequence: int | None = None,
-                      business_stage: str | None = None) -> int:
+                      business_stage: str | None = None, experiment_sample: str | None = None) -> int:
         _, existing_reservations, existing_settlements, search_reservations, search_settlements = self._load_ledger()
         if model != "gpt-6-luna":
             raise ProviderBudgetBlocked("Outreach research is restricted to the bounded GPT-6 Luna model path")
+        if (is_experiment_business_job(self.job_key)
+                and (not self._business_v3_authorized
+                     or not any((grounded_query_id, business_stage, experiment_sample)))):
+            raise ProviderBudgetBlocked("Research revision calls require a trusted, explicit stage or sample binding")
         if set(search_reservations) - set(search_settlements):
             raise ProviderBudgetBlocked("An earlier search request has an unresolved billable outcome; reconciliation is required")
         if any(sequence not in existing_settlements for sequence in existing_reservations):
             raise ProviderBudgetBlocked("An earlier model request has an unresolved billable outcome; reconciliation is required")
-        if len(existing_reservations) >= self.MAX_MODEL_CALLS:
-            raise ProviderBudgetBlocked(f"The durable job has exhausted its {self.MAX_MODEL_CALLS} model-call allowance")
+        if len(existing_reservations) >= self.model_call_limit:
+            raise ProviderBudgetBlocked(f"The durable job has exhausted its {self.model_call_limit} model-call allowance")
         output_cap = 2800 if business_stage and self._business_v3_authorized else self.MAX_OUTPUT_TOKENS_PER_CALL
         if max_output_tokens < 1 or max_output_tokens > output_cap:
             raise ProviderBudgetBlocked("Model output token cap exceeds the one-job budget")
@@ -447,25 +508,37 @@ class OutreachProviderBudget:
             self.MAX_INPUT_TOKENS_PER_CALL / 1_000_000 * max(pricing["input"], pricing["cache_write"])
             + max_output_tokens / 1_000_000 * pricing["output"]
         )
-        if business_stage is not None:
+        if experiment_sample is not None:
+            samples = {row.get("experiment_sample") for row in existing_reservations.values()
+                       if row.get("experiment_sample")}
+            if (not is_experiment_business_job(self.job_key) or not self._business_v3_authorized
+                    or grounded_query_id is not None or grounded_sequence is not None or business_stage is not None
+                    or not isinstance(experiment_sample, str) or not re.fullmatch(r"[0-9a-f]{64}", experiment_sample)
+                    or experiment_sample in samples or len(samples) >= self.MAX_EXPERIMENT_SAMPLES):
+                raise ProviderBudgetBlocked("The requested sample does not match the authorized controlled plan")
+        elif business_stage is not None:
             stages = {row.get("business_stage") for row in existing_reservations.values()}
             if (not self._business_v3_authorized or grounded_query_id is not None
                     or business_stage not in {"understanding", "analysis"} or business_stage in stages
                     or (business_stage == "understanding" and existing_reservations)
-                    or (business_stage == "analysis" and "understanding" not in stages)):
+                    or (business_stage == "analysis" and "understanding" not in stages
+                        and self._inherited_provider_summary is None)):
                 raise ProviderBudgetBlocked("Semantic stage does not match the authorized business plan")
         elif grounded_query_id is not None:
             prior_grounded = [row for row in existing_reservations.values() if row.get("grounded_query_id")]
             next_grounded = len(prior_grounded) + 1
+            revision = is_experiment_business_job(self.job_key)
             if (not grounded_query_id or not self._visibility_authorized()
                     or os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() != model
-                    or not 1 <= next_grounded <= 3 or grounded_sequence != next_grounded
-                    or any(row["grounded_query_id"] == grounded_query_id for row in prior_grounded)
+                    or not 1 <= next_grounded <= 3 or type(grounded_sequence) is not int
+                    or not 1 <= grounded_sequence <= 3 or (not revision and grounded_sequence != next_grounded)
+                    or any(row["grounded_query_id"] == grounded_query_id or row.get("grounded_sequence") == grounded_sequence
+                           for row in prior_grounded)
                     or any(not row.get("grounded_query_id") and row.get("business_stage") != "understanding"
                            for row in existing_reservations.values())):
                 raise ProviderBudgetBlocked("Grounded measurement requires an approved versioned job and unspent query")
-            worst = 0.50  # Conservative allowance for one bounded Responses request, not an invoice.
-        elif any(record.get("grounded_query_id") or record.get("business_stage")
+            worst = self.EXPERIMENT_REVISION_GROUNDED_RESERVATION_USD if revision else 0.50
+        elif any(record.get("grounded_query_id") or record.get("business_stage") or record.get("experiment_sample")
                  for record in existing_reservations.values()):
             raise ProviderBudgetBlocked("Legacy model requests cannot share the business research allowance")
         self._ensure_capacity(worst)
@@ -478,6 +551,7 @@ class OutreachProviderBudget:
             **({"grounded_query_id": grounded_query_id, "grounded_sequence": grounded_sequence}
                if grounded_query_id is not None else {}),
             **({"business_stage": business_stage} if business_stage is not None else {}),
+            **({"experiment_sample": experiment_sample} if experiment_sample is not None else {}),
         })
         self.reservations.append({"sequence": sequence, "input_token_limit": self.MAX_INPUT_TOKENS_PER_CALL,
                                   "output_token_limit": max_output_tokens,
@@ -508,6 +582,7 @@ class OutreachProviderBudget:
             "cache_write_tokens": writes, "cache_write_usage_reported": write_reported,
             "completion_tokens": completion, "actual_cost_usd": float(cost),
             "cost_basis": "provider_usage_with_conservative_cache_write_assumption",
+            **({"experiment_sample": reservation["experiment_sample"]} if reservation.get("experiment_sample") else {}),
         })
         self.settlements[sequence] = {"actual_cost_usd": float(cost)}
 
@@ -518,6 +593,23 @@ class OutreachProviderBudget:
     def has_unsettled_provider(self) -> bool:
         _, model, model_settled, search, search_settled = self._load_ledger()
         return bool(set(model) - set(model_settled) or set(search) - set(search_settled))
+
+    def only_unsettled_controlled_samples(self) -> bool:
+        """A previously archived experiment may be replayed, never re-requested."""
+        _, reservations, settlements, searches, search_settlements = self._load_ledger()
+        pending = set(reservations) - set(settlements)
+        return bool(pending and not (set(searches) - set(search_settlements))
+                    and all(reservations[seq].get("experiment_sample") for seq in pending))
+
+    def experiment_sample_reservation(self, sample_id: str):
+        _, reservations, _, _, _ = self._load_ledger()
+        return next((seq for seq, row in reservations.items() if row.get("experiment_sample") == sample_id), None)
+
+    def experiment_sample_pending(self, sequence: int, sample_id: str) -> bool:
+        _, reservations, settlements, _, _ = self._load_ledger()
+        if not reservations.get(sequence) or reservations[sequence].get("experiment_sample") != sample_id:
+            raise ProviderBudgetBlocked("The experimental response does not match its immutable sample reservation")
+        return sequence not in settlements
 
     def semantic_model_pending(self, sequence: int, stage: str) -> bool:
         _, reservations, settlements, _, _ = self._load_ledger()
@@ -556,9 +648,16 @@ class OutreachProviderBudget:
         if (observation.get("query_id") != query_id or not isinstance(response_id, str) or not response_id.strip()
                 or not isinstance(model, str) or not (model == "gpt-6-luna" or model.startswith("gpt-6-luna-"))
                 or type(tools) is not int or not 0 <= tools <= self.grounded_web_action_limit
-                or type(prompt) is not int or not 0 <= prompt <= 1_050_000
+                or type(prompt) is not int or not 0 <= prompt <= self.MAX_GROUNDED_INPUT_TOKENS
                 or type(completion) is not int or not 0 <= completion <= reservation["output_token_limit"]):
             raise ProviderBudgetBlocked("Provider usage is incomplete; the full grounded reservation stays charged")
+        if is_experiment_business_job(self.job_key):
+            pricing = MODEL_TOKEN_PRICING["gpt-6-luna"]
+            estimate = ((Decimal(prompt) * Decimal(str(max(pricing["input"], pricing["cache_write"])))
+                         + Decimal(completion) * Decimal(str(pricing["output"]))) / Decimal(1_000_000)
+                        + Decimal(tools) * self.GROUNDED_WEB_COST_PER_ACTION_USD)
+            if estimate > self._decimal(reservation["worst_case_cost_usd"], "grounded reservation"):
+                raise ProviderBudgetBlocked("Reported web usage exceeded its held reservation")
         self.store.append("outreach_provider_budget", {
             "record_id": f"outreach-budget:{self.job_key}:model:{sequence}:settle",
             "event": "settle_model", "job_key": self.job_key, "sequence": sequence,

@@ -73,3 +73,35 @@ def test_controlled_version_reuses_legacy_checkpoint_without_mutating_it(db):
     assert submit_versioned(db, key, selector) == job
     with pytest.raises(ValueError, match="does not match"):
         submit_versioned(db, key, {**selector, "submission_id":"irrelevant"})
+
+
+def test_experiment_revision_only_adopts_same_completed_v3(db, monkeypatch):
+    monkeypatch.setenv("GEO_OUTREACH_BUSINESS_DAILY_RUNS", "3")
+    original_key = "outreach-v2:inv-a"
+    old_key = original_key + ":business-v3"
+    new_key = original_key + ":business-v3-experiment-v1"
+    body = profile()
+    selector = dict(report_version="business-v3-experiment-v1", invitation_id=body["invitation_id"],
+                    submission_id=body["consent"]["submission_id"], profile_id=body["profile_id"],
+                    website=body["identity"]["website"])
+    with pytest.raises(ValueError, match="completed original"):
+        submit_versioned(db, new_key, selector)
+
+    submit_business(db, old_key, body)
+    with pytest.raises(ValueError, match="completed original"):
+        submit_versioned(db, new_key, selector)
+    update(db, old_key, property_id=71, audit_id=9, status="COMPLETED")
+    before = get_job(db, old_key)
+    with pytest.raises(ValueError, match="explicitly versioned"):
+        submit_business(db, new_key, {**body, "report_version": selector["report_version"]})
+    with pytest.raises(ValueError, match="does not match"):
+        submit_versioned(db, new_key, {**selector, "submission_id": "unbound"})
+    accepted = submit_versioned(db, new_key, selector)
+    assert accepted["status"] == "QUEUED"
+    assert submit_versioned(db, new_key, selector) == accepted
+    assert get_job(db, old_key) == before
+
+    future = {**profile("inv-next"), "report_version": selector["report_version"]}
+    future_job = submit_business(db, "outreach-v2:inv-next:business-v3-experiment-v1", future)
+    assert future_job["status"] == "QUEUED"
+    assert get_job(db, "outreach-v2:inv-next:business-v3") is None

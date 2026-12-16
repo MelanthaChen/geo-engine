@@ -1,8 +1,8 @@
 import math
 import statistics
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
-from app.evaluation.evaluator import Evaluator
+from app.evaluation.evaluator import Evaluator, extract_citations_new
 from app.evaluation.subjective_evaluator import SubjectiveImpressionEvaluator
 
 
@@ -33,7 +33,7 @@ class ExperimentEvaluationPipeline:
         self.evaluator = evaluator or Evaluator()
         self.subjective_evaluator = subjective_evaluator
 
-    def evaluate_outputs(self, outputs, *, selected_document):
+    def evaluate_outputs(self, outputs, *, selected_document, zero_without_any_citations=False):
         for output in outputs:
             result = self.evaluator.evaluate(
                 answer=output["answer"],
@@ -42,6 +42,13 @@ class ExperimentEvaluationPipeline:
                 selected_url=selected_document.url,
                 selected_rank=selected_document.rank,
             )
+            if zero_without_any_citations and not any(
+                citations for paragraph in extract_citations_new(output["answer"]) for _, _, citations in paragraph
+            ):
+                # In this fixed-corpus intervention, an attributable complete
+                # answer with no citations earns zero. Do not apply the
+                # legacy uniform normalization fallback to an empty endpoint.
+                result = replace(result, pawc=0.0, word_score=0.0, position_score=0.0, visibility_score=0.0)
             output["evaluation"] = result
             output["evaluation_record"] = {
                 "evaluator": self.name,

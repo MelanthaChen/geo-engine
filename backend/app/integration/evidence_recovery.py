@@ -1,0 +1,432 @@
+"""Recover and validate a frozen business baseline without rewriting its source run."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime
+import hashlib
+import json
+import re
+
+from app.integration.grounded_visibility import (
+    ADJUDICATION_PROTOCOL, MODEL, PLATFORM_ID, PROTOCOL, adjudicate_archived_observation, measure_grounded,
+)
+from app.integration.semantic_research import (
+    PROTOCOL as SEMANTIC_PROTOCOL, _ANSWER_INSTRUCTIONS, _UNDERSTAND_INSTRUCTIONS,
+    _contains, _fingerprint, compact_pages, run_stage, validate_analysis, validate_understanding,
+)
+from app.integration.visibility_quality import (
+    REPORT_SCHEMA, _digest, _format_queries, _host, _measure_exa, _scope_pages, _url, create_report_evidence,
+)
+
+RELEASE_VERSION = "business-v3-experiment-v1"
+RECOVERY_PROTOCOL = "frozen-business-checkpoint/v1"
+
+
+def _exact_timestamp(value):
+    try:
+        return bool(datetime.fromisoformat(str(value).replace("Z", "+00:00")).tzinfo)
+    except (ValueError, TypeError):
+        return False
+
+
+def _record(store, key):
+    value = store.get_record(key)
+    return value if isinstance(value, dict) and value.get("record_id") == key else None
+
+
+def _previous_source(store, job_key, source, pages, identity):
+    old_key, old_result, audit_id = source.get("job_key"), source.get("result"), source.get("audit_id")
+    legacy = job_key.removesuffix(":" + RELEASE_VERSION) + ":business-v3"
+    if (not job_key.endswith(":" + RELEASE_VERSION) or old_key != legacy
+            or not isinstance(old_result, dict) or old_result.get("report_version") != "business-v3"
+            or old_result.get("audit_id") != audit_id or not audit_id
+            or (old_result.get("audit_reference") or {}).get("audit_id") != audit_id):
+        raise ValueError("Prior evidence does not belong to this exact invitation, capture and version")
+    prior = old_result.get("report_evidence")
+    bound_website = (old_result.get("consent_evidence") or {}).get("scope_website")
+    source_invitation = (old_result.get("consent_evidence") or {}).get("invitation_id")
+    if (not isinstance(prior, dict) or prior.get("schema_version") != REPORT_SCHEMA
+            or old_key != "outreach-v2:" + str(source_invitation or "") + ":business-v3"
+            or _url(bound_website) != _url(identity.get("website"))
+            or (prior.get("identity") or {}).get("business_name") != identity.get("business_name")
+            or (prior.get("identity") or {}).get("status") != identity.get("status")
+            or identity.get("status") != "VERIFIED"):
+        raise ValueError("Prior evidence has a different target or no verified first-party scope")
+    old_ids = {p["id"]: (_url(p.get("url")), p.get("content_sha256")) for p in prior.get("pages") or []}
+    ids = {p["id"]: (_url(p.get("url")), p.get("content_sha256")) for p in pages}
+    if not old_ids or old_ids != ids or not all(address and checksum for address, checksum in ids.values()):
+        raise ValueError("Original audit pages or fingerprints changed; frozen measurements were not reused")
+    root_id = old_result.get("record_id")
+    if not isinstance(root_id, str) or _record(store, root_id) != old_result:
+        raise ValueError("Original Engine export is missing or no longer matches the bound result")
+    return old_key, prior
+
+
+def _prior_ledger(store, old_key):
+    if hasattr(store, "records_for_job"):
+        rows = store.records_for_job("outreach_provider_budget", old_key)
+    else:
+        rows = [row for row in store.records("outreach_provider_budget") if row.get("job_key") == old_key]
+    bykind = {}
+    for event in ("reserve_model", "settle_model", "reserve_search", "settle_search"):
+        matching = [row for row in rows if row.get("event") == event and row.get("job_key") == old_key]
+        indexes = {(row.get("sequence") or 1): row for row in matching}
+        if len(indexes) != len(matching):
+            raise ValueError("Historical provider ledger has duplicate entries")
+        bykind[event] = indexes
+    closed = all(set(bykind["reserve_" + name]) == set(bykind["settle_" + name]) for name in ("model", "search"))
+    return bykind, closed
+
+
+def _exact_plans(store, old_key, identity, prior):
+    gids = "outreach-grounded:" + hashlib.sha256(old_key.encode()).hexdigest()[:24]
+    eids = "outreach-visibility:" + _digest(old_key)[:24]
+    groundplan, exaplan = _record(store, gids + ":plan"), _record(store, eids + ":plan")
+    if groundplan and (groundplan.get("protocol") != PROTOCOL or groundplan.get("model") != MODEL
+                       or _url(groundplan.get("target_website")) != _url(identity["website"])):
+        raise ValueError("Original grounded plan no longer matches the verified target")
+    if exaplan and (exaplan.get("schema_version") != REPORT_SCHEMA
+                    or _url(exaplan.get("website")) != _url(identity["website"])):
+        raise ValueError("Original Exa plan no longer matches the verified target")
+    if groundplan and exaplan and groundplan.get("queries") != exaplan.get("queries"):
+        raise ValueError("Historical provider query plans disagree")
+    planned = (groundplan or exaplan or {}).get("queries")
+    queries = _format_queries({"identity": identity, "queries": prior.get("queries") or []})
+    indexed = {row["id"]: row for row in queries}
+    if (not isinstance(planned, list) or not 1 <= len(planned) <= 3 or len({p["id"] for p in planned}) != len(planned)
+            or any(indexed.get(query["id"]) != query for query in planned)):
+        raise ValueError("No consistent frozen provider query sample could be recovered")
+    return queries, planned, gids, eids
+
+
+def _matching_saved_rows(store, sample, prefix, platform, ledger):
+    valid, raw, attempted = {}, [], set()
+    for ordinal, query in enumerate(sample, 1):
+        ident = f"{prefix}:{ordinal}"
+        row = _record(store, ident)
+        if row is None:
+            continue
+        if (row.get("source_id") != ident or row.get("query_id") != query["id"]
+                or row.get("platform_id") != platform):
+            raise ValueError("Historical observation cannot be tied to its immutable query")
+        seq = row.get("reservation_sequence", ordinal)
+        surface = "model" if platform == PLATFORM_ID else "search"
+        reserved = ledger["reserve_" + surface].get(seq)
+        settled = ledger["settle_" + surface].get(seq)
+        if not reserved or reserved.get("grounded_query_id" if surface == "model" else "visibility_query_id") != query["id"]:
+            raise ValueError("Historical observation cannot be tied to its reserved provider request")
+        if surface == "model" and (row.get("protocol") != PROTOCOL or not row.get("provider_response_id")
+                                   or not settled or settled.get("provider_response_id") != row["provider_response_id"]):
+            raise ValueError("Historical grounded response is not corroborated by a settled request")
+        attempted.add(query["id"])
+        raw.append(row)
+        if row.get("status") != "MEASURED":
+            continue
+        if not settled or not _exact_timestamp(row.get("measured_at")):
+            raise ValueError("A historical measured result lacks dated settled provenance")
+        if ((surface == "model" and (not row.get("citation_evidence") or row.get("web_tool_calls") not in {1, 2}
+                                     or row.get("measurement_type") != "web_grounded_recommendation"))
+                or (surface == "search" and (settled.get("provider") != "exa"
+                                             or row.get("measurement_type") != "search_result_placement"))):
+            raise ValueError("A historical measured result is missing its surface evidence")
+        valid[query["id"]] = row
+    return valid, raw, attempted
+
+
+def _archived_semantic(store, old_key, stage, ledger, payload):
+    key = "outreach-semantic:" + _fingerprint(old_key)[:24] + ":" + stage
+    plan, record = _record(store, key + ":plan"), _record(store, key)
+    if not plan or not record:
+        return {}, "No immutable historical " + stage + " output."
+    instructions = {"understanding": _UNDERSTAND_INSTRUCTIONS, "analysis": _ANSWER_INSTRUCTIONS}[stage]
+    exact_hash = _fingerprint([instructions, json.dumps(payload, ensure_ascii=False, sort_keys=True)])
+    seq = record.get("reservation")
+    reserved, settled = ledger["reserve_model"].get(seq), ledger["settle_model"].get(seq)
+    counts = record.get("usage") or {}
+    if (plan.get("stage") != stage or record.get("stage") != stage
+            or plan.get("protocol") != SEMANTIC_PROTOCOL or record.get("protocol") != SEMANTIC_PROTOCOL
+            or plan.get("prompt_sha256") != exact_hash or record.get("prompt_sha256") != exact_hash
+            or plan.get("model") != MODEL or not isinstance(record.get("model"), str)
+            or not (record["model"] == MODEL or record["model"].startswith(MODEL + "-"))
+            or not record.get("provider_response_id") or record.get("finish_reason") != "stop"
+            or not reserved or reserved.get("business_stage") != stage or not settled
+            or any(counts.get(field) != settled.get(field) for field in ("prompt_tokens", "completion_tokens"))):
+        return {}, "Saved semantic response did not match its original plan and settled request."
+    try:
+        content = json.loads(record.get("text") or "")
+        if isinstance(content, dict):
+            return content, None
+    except (TypeError, ValueError):
+        pass
+    return {}, "Saved semantic response was not parseable JSON."
+
+
+def _original_competitor_pages(store, old_key, prior):
+    found = []
+    candidates = prior.get("competitors") or []
+    for page in prior.get("competitor_evidence") or []:
+        host = _host(page.get("url"))
+        ident = "outreach-competitor:" + _fingerprint([old_key, host])[:24]
+        record = _record(store, ident)
+        if (record and record.get("status") == "VERIFIED" and page in (record.get("pages") or [])
+                and any(candidate.get("query_id") == page.get("query_id")
+                        and set(candidate.get("evidence_ids") or []) & set(page.get("provider_evidence_ids") or [])
+                        and _host(candidate.get("url")) == host for candidate in candidates)):
+            found.append(deepcopy(page))
+    return found
+
+
+def _known_website_text(page):
+    return " ".join(str(page.get(key) or "") for key in ("title", "excerpt", "competitor_name"))
+
+
+def _cross_resolve_competitors(rows, competitor_pages, identity, *, store, job_key, fetcher):
+    """Reuse an already verified official competitor page only when a cited listing proves linkage."""
+    from app.integration.grounded_visibility import _listing_snapshot, _occurrences, _same_name
+
+    additions = []
+    locality = str(identity.get("location") or "").split(",")[0]
+    if not locality:
+        return additions
+    maximum_checks = 2
+    for row in rows:
+        if row.get("status") != "MEASURED" or row.get("platform_id") != PLATFORM_ID:
+            continue
+        for entry in row.get("recommendation_entries") or []:
+            name = entry.get("name")
+            if entry.get("is_target") is not False or not name or _same_name(name, identity.get("business_name")):
+                continue
+            matching_pages = [page for page in competitor_pages
+                              if page.get("query_id") != row["query_id"] and _host(page.get("url"))
+                              and _occurrences(name, _known_website_text(page))
+                              and _occurrences(locality, _known_website_text(page))]
+            if not matching_pages or len({_host(page.get("url")) for page in matching_pages}) != 1:
+                continue
+            annotations = [item for item in row.get("citation_evidence") or []
+                           if item.get("id") in (entry.get("evidence_ids") or [])
+                           and (_url(item.get("url")) or "").startswith("https://")]
+            for page in matching_pages[:1]:
+                for annotation in annotations[:1]:
+                    if maximum_checks <= 0:
+                        return additions
+                    maximum_checks -= 1
+                    url = _url(annotation["url"])
+                    match_id = "outreach-competitor-relation:" + _fingerprint(
+                        [job_key, row.get("source_id"), page["id"], annotation["id"]]
+                    )[:28]
+                    existing = _record(store, match_id)
+                    if existing is not None:
+                        if existing.get("derived"):
+                            additions.append(existing["derived"])
+                        continue
+                    try:
+                        snapshot = (fetcher or _listing_snapshot)(url)
+                    except (ValueError, TypeError, OSError, TimeoutError):
+                        snapshot = None
+                    third_party = bool(snapshot and _url(snapshot.get("url")) == url and _host(url) != _host(page["url"])
+                                       and _exact_timestamp(snapshot.get("captured_at"))
+                                       and _occurrences(name, " ".join([str(snapshot.get("title") or ""),
+                                                                         *snapshot.get("labels", [])]))
+                                       and _occurrences(locality, str(snapshot.get("text") or ""))
+                                       and any(_host(link) == _host(page["url"]) for link in snapshot.get("links") or []))
+                    direct = _host(url) == _host(page["url"])
+                    derived = None
+                    if direct or third_party:
+                        derived = {
+                            **page, "id": "competitor-page:" + _fingerprint(match_id)[:20],
+                            "query_id": row["query_id"], "provider_evidence_ids": [annotation["id"]],
+                            "original_page_evidence_id": page["id"], "identity_binding": (
+                                "EXACT_OFFICIAL_DOMAIN" if direct else ADJUDICATION_PROTOCOL),
+                            "identity_citation_url": url,
+                            "identity_capture_at": (snapshot or {}).get("captured_at") if third_party else page.get("captured_at"),
+                        }
+                    record = {"record_id": match_id, "derived": derived}
+                    store.append("outreach_competitor_relation", record)
+                    if store.get_record(match_id) != record:
+                        raise ValueError("Same-query competitor link could not be saved")
+                    if derived:
+                        additions.append(derived)
+    return additions
+
+
+def _analysis_context(context, understood, sample, observations, competitors, competitor_pages):
+    return {
+        **context, "verified_facts": understood["facts"], "frozen_queries": sample,
+        "uncertain_or_conflicting_information": understood["uncertainties"],
+        "provider_observations": [
+            {key: row.get(key) for key in ("source_id", "platform_id", "query_id", "measured_at",
+                                         "target_position", "target_recommended", "target_appeared", "cited_urls")}
+            | {"evidence_sample": str(row.get("answer_excerpt") or "").strip()[:500],
+               "items": [{key: entry.get(key) for key in ("name", "position", "rank", "title", "url", "source_id")}
+                         for entry in (row.get("recommendation_entries") or row.get("results") or [])[:3]]}
+            for row in observations if row.get("status") == "MEASURED"
+        ],
+        "competitors": competitors[:3],
+        "competitor_page_evidence": [dict(page, excerpt=str(page.get("excerpt") or "").strip()[:650])
+                                     for page in competitor_pages[:4]],
+    }
+
+
+def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, budget=None,
+                              enable_new_work=False, provider=None, grounded_provider=None,
+                              semantic_provider=None, citation_fetcher=None):
+    """Re-adjudicate one exact source capture; only an authorized ledger may fill frozen gaps."""
+    import os
+
+    identity, pages = discovery.get("identity") or {}, _scope_pages(discovery)
+    old_key, prior = _previous_source(store, job_key, source_checkpoint, pages, identity)
+    ledger, closed = _prior_ledger(store, old_key)
+    all_queries, sample, grounded_prefix, exa_prefix = _exact_plans(store, old_key, identity, prior)
+    eligible_pages = {page["id"] for page in pages}
+    locality = str(identity.get("location") or "").split(",")[0]
+    anchored_queries = bool(locality and len(sample) >= 3 and len({str(query["intent"]).casefold() for query in sample}) >= 2
+        and all(query.get("evidence_ids") and set(query["evidence_ids"]) <= eligible_pages
+                and _contains(query["text"], locality)
+                and query["text"].strip().endswith("?")
+                and re.match(r"(?i)^(?:where|what|which)\b", query["text"])
+                for query in sample))
+    grounded, original_grounded, grounded_attempted = _matching_saved_rows(
+        store, sample, grounded_prefix, PLATFORM_ID, ledger)
+    exa, original_exa, exa_attempted = _matching_saved_rows(store, sample, exa_prefix, "exa", ledger)
+    initial = {PLATFORM_ID: deepcopy(grounded), "exa": deepcopy(exa)}
+    replay_only = bool(budget and getattr(budget, "only_unsettled_controlled_samples", lambda: False)())
+    if enable_new_work and (not closed or not budget or budget.job_key != job_key):
+        raise ValueError("Historical provider spend is unresolved or new exact budget is unavailable")
+    if enable_new_work and anchored_queries:
+        budget.authorize_business_v3()
+        if (grounded_provider is None or semantic_provider is None) and not replay_only:
+            from app.core.config import settings
+            if settings.OPENAI_API_KEY:
+                from app.providers import ProviderManager
+                configured = ProviderManager.get_provider("chatgpt")
+                grounded_provider = grounded_provider or configured
+                semantic_provider = semantic_provider or configured
+        if ((replay_only or (grounded_provider is not None
+                             and os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() == MODEL))
+                and len(grounded) < len(sample)):
+            results, _ = measure_grounded(sample, identity, budget=budget, store=store, job_key=job_key,
+                provider_getter=lambda: grounded_provider, inherited_observations=grounded, replay_only=replay_only)
+            grounded = {item["query_id"]: item for item in results}
+        if len(exa) < len(sample):
+            results, _ = _measure_exa(sample, identity, budget=budget, store=store, job_key=job_key,
+                                      provider=provider, inherited_observations=exa, replay_only=replay_only)
+            exa = {item["query_id"]: item for item in results}
+
+    raw_by_surface = {PLATFORM_ID: {r["query_id"]: r for r in original_grounded},
+                      "exa": {r["query_id"]: r for r in original_exa}}
+    sample_ids = {query["id"] for query in sample}
+    observations = []
+    for query in all_queries:
+        qid = query["id"]
+        for surface, records in ((PLATFORM_ID, grounded), ("exa", exa)):
+            captured = records.get(qid) or raw_by_surface[surface].get(qid)
+            if captured is None:
+                observation = {"query_id": qid, "platform_id": surface, "status": "UNAVAILABLE",
+                    "measurement_type": "web_grounded_recommendation" if surface == PLATFORM_ID else "search_result_placement",
+                    "reason": "No usable provider observation was saved." if qid in sample_ids else "Outside the frozen measurement sample.",
+                    "target_appeared": None, "target_position": None, "measured_at": None, "target_resolution": (
+                        "FAILED" if qid in (grounded_attempted if surface == PLATFORM_ID else exa_attempted) else "UNSAMPLED")}
+            elif surface == PLATFORM_ID:
+                observation = adjudicate_archived_observation(
+                    captured, identity, store=store, job_key=job_key, sampled=True, citation_fetcher=citation_fetcher)
+            else:
+                observation = deepcopy(captured)
+                observation["target_resolution"] = ("VERIFIED_PRESENT" if observation.get("target_appeared") is True else
+                                                     "VERIFIED_ABSENT" if observation.get("target_appeared") is False else "FAILED")
+            if qid in initial[surface]:
+                observation["reused_historical_observation"] = True
+            observations.append(observation)
+
+    report = create_report_evidence({**discovery, "queries": all_queries}, observations, include_legacy_edits=False)
+    old_competitor_pages = _original_competitor_pages(store, old_key, prior)
+    competitor_pages = old_competitor_pages + _cross_resolve_competitors(
+        observations, old_competitor_pages, identity, store=store, job_key=job_key, fetcher=citation_fetcher)
+    context = {"identity": identity, "pages": compact_pages(pages)}
+    semantic, understanding_reason = _archived_semantic(store, old_key, "understanding", ledger, context)
+    understood = validate_understanding(semantic, identity, pages)
+    facts, uncertainties = understood["facts"], understood["uncertainties"]
+    valid_facts = len(facts) >= 3 and len({item["kind"] for item in facts}) >= 2
+    prior_analysis_context = _analysis_context(context, understood, sample, original_grounded + original_exa,
+                                               prior.get("competitors") or [], old_competitor_pages)
+    old_analysis, analysis_reason = _archived_semantic(store, old_key, "analysis", ledger, prior_analysis_context)
+    findings, edits, quotes = validate_analysis(old_analysis, pages, sample, observations,
+                                                report["competitors"], competitor_pages)
+    reused_analysis = bool(old_analysis)
+    fresh_grounded = any(item.get("status") == "MEASURED" and item.get("target_resolution") in
+                         {"VERIFIED_PRESENT", "VERIFIED_ABSENT"} and not item.get("reused_historical_observation")
+                         for item in observations if item["platform_id"] == PLATFORM_ID)
+    independently_resolved = any(item.get("identity_evidence") for item in observations)
+    resolved_gaps = {item["query_id"] for item in observations if item["platform_id"] == PLATFORM_ID
+                     and item.get("target_resolution") in {"VERIFIED_PRESENT", "VERIFIED_ABSENT"}}
+    comparable_competition = any(page.get("query_id") in resolved_gaps for page in competitor_pages)
+    adequate_to_design = (bool(resolved_gaps) and comparable_competition and
+                          sum(row.get("status") == "MEASURED" and row["platform_id"] == "exa"
+                              for row in observations) >= 3)
+    if (enable_new_work and (semantic_provider or replay_only) and anchored_queries and valid_facts
+            and len(edits) < 2 and adequate_to_design and len(pages) >= 2
+            and (fresh_grounded or independently_resolved) and
+            (not budget.has_unsettled_provider() or replay_only)):
+        payload = _analysis_context(context, understood, sample,
+                                    observations, report["competitors"], competitor_pages)
+        fresh_analysis, fresh_reason = run_stage("analysis", payload, provider=semantic_provider, budget=budget,
+                                                 store=store, job_key=job_key)
+        new_findings, new_edits, new_quotes = validate_analysis(fresh_analysis or {}, pages, sample, observations,
+                                                                report["competitors"], competitor_pages)
+        if len(new_edits) > len(edits):
+            findings, edits, quotes = new_findings, new_edits, new_quotes
+            reused_analysis = False
+        analysis_reason = fresh_reason or analysis_reason
+    for fact in facts:
+        for pid in fact["evidence_ids"]:
+            quotes.setdefault(pid, []).append(fact["quote"])
+    for page in report["pages"]:
+        if page["id"] in quotes:
+            page["exact_quotes"] = sorted(set(quotes[page["id"]]))
+    for edit in edits:
+        edit["method"] = "evidence_bound_llm"
+        edit["analysis_provenance"] = "REVALIDATED_ARCHIVE" if reused_analysis else "NEW_VALIDATED_STAGE"
+    resolved_grounded = {item["query_id"] for item in observations if item["platform_id"] == PLATFORM_ID and
+                         item.get("target_resolution") in {"VERIFIED_PRESENT", "VERIFIED_ABSENT"}}
+    coverage = {
+        "frozen_query_count": len(sample), "proposed_query_count": len(all_queries),
+        "grounded_resolved": len(resolved_grounded),
+        "grounded_reused": len(initial[PLATFORM_ID]), "exa_reused": len(initial["exa"]),
+        "prior_ledger_reconciled": closed,
+    }
+    report.update(
+        findings=findings, recommendations=edits, competitor_evidence=competitor_pages,
+        business_understanding={"method": "evidence_bound_llm", "status": "VALIDATED" if valid_facts else "INCOMPLETE",
+                                "facts": facts, "uncertainties": uncertainties, "reason": understanding_reason,
+                                "provenance": "REVALIDATED_ARCHIVE"},
+        semantic_analysis={"method": "evidence_bound_llm", "status": "VALIDATED" if len(edits) >= 2 else "INCOMPLETE",
+                           "provenance": "REVALIDATED_ARCHIVE" if reused_analysis else "NEW_VALIDATED_STAGE",
+                           "reason": analysis_reason},
+        frozen_query_validation={"status": "VALIDATED" if anchored_queries else "INCOMPLETE",
+                                 "method": "revalidated_frozen_queries", "query_ids": [query["id"] for query in sample],
+                                 "distinct_intents": len({str(query["intent"]).casefold() for query in sample})},
+        recovery={"protocol": RECOVERY_PROTOCOL, "source_audit_id": source_checkpoint["audit_id"], **coverage},
+        provider_budget=(budget.public_spending_summary() if budget is not None else deepcopy(prior.get("provider_budget") or {})),
+    )
+    issues = [text for text in report["quality"]["issues"]
+              if "bounded web-grounded" not in text
+              and ("Two distinct pages" not in text or len(edits) < 2)]
+    if len(resolved_grounded) < 3:
+        issues.append("Three resolved, distinct grounded discovery observations are required.")
+    if not valid_facts:
+        issues.append("Fewer than three validated first-party facts across two kinds.")
+    if not anchored_queries:
+        issues.append("Frozen discovery queries did not pass the exact first-party context and distinct intent checks.")
+    if not competitor_pages:
+        issues.append("No independent same-query competitor site evidence was recovered.")
+    report["research_progress"] = {
+        "semantic_understanding": report["business_understanding"]["status"],
+        "visibility": "OBSERVED" if coverage["grounded_resolved"] or initial["exa"] else "UNAVAILABLE",
+        "competitor_websites": "VERIFIED" if competitor_pages else "UNAVAILABLE",
+        "semantic_analysis": report["semantic_analysis"]["status"],
+        "unsettled_provider": (budget.has_unsettled_provider() and not replay_only) if budget is not None else not closed,
+        "unsettled_controlled_samples": replay_only,
+    }
+    if report["research_progress"]["unsettled_provider"]:
+        issues.append("Provider accounting is unresolved; no further requests are allowed.")
+    report["quality"] = {"status": "INCOMPLETE_DRAFT" if issues else "READY_FOR_ADMIN_REVIEW", "issues": issues}
+    return report

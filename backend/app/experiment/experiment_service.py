@@ -27,6 +27,7 @@ CUSTOM_BENCHMARK_QUERIES = [
 ]
 
 PAPER_MODE_SEED_COUNT = 5
+CONTROLLED_INTERVENTION_DATASET = 'outreach_controlled_intervention_v1'
 
 
 class ExperimentService:
@@ -104,8 +105,12 @@ class ExperimentService:
         repetitions_per_context: int = 5,
     ) -> Experiment:
         strategies = self._normalize_strategies(strategies)
-        self._validate_strategies(strategies)
-        strategies = self._paper_mode_strategies(dataset_name, strategies)
+        if dataset_name == CONTROLLED_INTERVENTION_DATASET:
+            if strategies != ["original", "controlled_edit"] or repetitions_per_context != 2:
+                raise ValueError("Controlled experiments require exactly two planned samples per fixed arm.")
+        else:
+            self._validate_strategies(strategies)
+            strategies = self._paper_mode_strategies(dataset_name, strategies)
         benchmark_input = self._build_benchmark_input(
             number_of_queries,
             dataset_name,
@@ -137,6 +142,8 @@ class ExperimentService:
 
         if not experiment:
             raise ValueError(f"Experiment {experiment_id} not found")
+        if experiment.dataset_name == CONTROLLED_INTERVENTION_DATASET:
+            raise ValueError("Controlled intervention runs require the consent-bound, frozen experiment executor.")
 
         strategies = json.loads(experiment.strategies_json or "[]")
         queries, uploaded_documents_by_query = self._load_query_plan(
@@ -323,6 +330,8 @@ class ExperimentService:
             return self._build_uploaded_dataset_entries(
                 number_of_queries,
                 dataset_documents,
+                minimum_documents=(2 if dataset_name == CONTROLLED_INTERVENTION_DATASET
+                                   else GenerativeEngineService.PAPER_TOP_K),
             )
 
         if dataset_name == "geo_bench":
@@ -391,6 +400,8 @@ class ExperimentService:
         self,
         number_of_queries: int,
         dataset_documents: list[dict[str, Any]],
+        *,
+        minimum_documents: int = GenerativeEngineService.PAPER_TOP_K,
     ) -> list[dict[str, Any]]:
         grouped: dict[str, list[dict[str, Any]]] = {}
         query_order = []
@@ -431,11 +442,10 @@ class ExperimentService:
                 key=lambda document: document["rank"],
             )
 
-            if len(documents) < GenerativeEngineService.PAPER_TOP_K:
+            if len(documents) < minimum_documents:
                 raise ValueError(
-                    f"Uploaded dataset query {query!r} has {len(documents)} "
-                    "documents; the Princeton reproduction requires exactly "
-                    "five ranked documents per query."
+                    f"Uploaded dataset query {query!r} has {len(documents)} documents; "
+                    f"the selected protocol requires at least {minimum_documents} ranked documents."
                 )
 
             entries.append(
@@ -452,8 +462,8 @@ class ExperimentService:
 
         return entries
 
+    @staticmethod
     def _documents_from_uploaded_entry(
-        self,
         entry: dict[str, Any],
     ) -> list[RetrievedDocument]:
         documents = []
@@ -471,7 +481,7 @@ class ExperimentService:
                     source_role=document.get("source_role"),
                     retrieval_provider=document.get("retrieval_provider"),
                     retrieved_at=(
-                        self._parse_iso_datetime(document["retrieved_at"])
+                        ExperimentService._parse_iso_datetime(document["retrieved_at"])
                         if document.get("retrieved_at") else None
                     ),
                     content_sha256=document.get("content_sha256"),

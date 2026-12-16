@@ -189,6 +189,8 @@ class TeacherPipeline:
                 selectinload(Experiment.runs).selectinload(ExperimentRun.metrics),
             )
             .filter(Experiment.status == "completed")
+            .filter((Experiment.dataset_name.is_(None)) |
+                    (Experiment.dataset_name != "outreach_controlled_intervention_v1"))
             .order_by(Experiment.completed_at.asc())
             .all()
         )

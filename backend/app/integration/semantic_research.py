@@ -265,7 +265,7 @@ def validate_analysis(value, pages, query_rows, observations, competitors, compe
     return findings, edits, {key: sorted(quotes) for key, quotes in exact_quotes.items()}
 
 
-def run_stage(stage, payload, *, provider, budget, store, job_key):
+def run_stage(stage, payload, *, provider, budget, store, job_key, replay_only=False):
     """One paid invocation per stage; verified response checkpoint precedes settlement and parsing."""
     instructions = {"understanding": _UNDERSTAND_INSTRUCTIONS, "analysis": _ANSWER_INSTRUCTIONS}[stage]
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -274,12 +274,14 @@ def run_stage(stage, payload, *, provider, budget, store, job_key):
     key = "outreach-semantic:" + _fingerprint(job_key)[:24] + ":" + stage
     plan = {"record_id": key + ":plan", "protocol": PROTOCOL, "stage": stage,
             "model": MODEL, "prompt_sha256": _fingerprint([instructions, prompt])}
-    if store.get_record(plan["record_id"]) is None:
+    if store.get_record(plan["record_id"]) is None and not replay_only:
         store.append("outreach_semantic_plan", plan)
     if store.get_record(plan["record_id"]) != plan:
         return None, "Saved semantic stage input changed; pending/billed work was preserved."
     archived = store.get_record(key)
     if archived is None:
+        if replay_only:
+            return None, "No saved semantic response exists for these exact analysis inputs."
         try:
             reservation = budget.reserve_model(
                 MODEL, [{"content": instructions}, {"content": prompt}], MAX_OUTPUT, business_stage=stage,
@@ -405,7 +407,8 @@ def collect_competitor_pages(competitors, *, store, job_key, crawler=None):
 
 
 def run_business_research(discovery, *, budget, store, job_key, provider=None,
-                          grounded_provider=None, semantic_provider=None, competitor_crawler=None):
+                          grounded_provider=None, semantic_provider=None, competitor_crawler=None,
+                          trustworthy_adjudication=False, citation_fetcher=None):
     """Run v3 using durable paid stages before rendering any editable content."""
     import os
     from app.integration.grounded_visibility import MODEL as WEB_MODEL, measure_grounded
@@ -414,6 +417,8 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
     )
 
     budget.authorize_business_v3()
+    replay_only = bool(trustworthy_adjudication
+        and getattr(budget, "only_unsettled_controlled_samples", lambda: False)())
     identity, pages = discovery.get("identity") or {}, _scope_pages(discovery)
     compact = compact_pages(pages)
     progress = {"semantic_understanding": "PENDING", "visibility": "PENDING",
@@ -426,9 +431,9 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
 
     context = {"identity": identity, "pages": compact}
     semantic, semantic_reason = (None, "No authorized semantic provider was configured.")
-    if semantic_provider is not None and identity.get("status") == "VERIFIED" and compact:
+    if (semantic_provider is not None or replay_only) and identity.get("status") == "VERIFIED" and compact:
         semantic, semantic_reason = run_stage("understanding", context, provider=semantic_provider,
-                                             budget=budget, store=store, job_key=job_key)
+                                             budget=budget, store=store, job_key=job_key, replay_only=replay_only)
     understood = validate_understanding(semantic or {}, identity, pages)
     candidate_queries = understood["queries"]
     use_semantic_queries = (len(candidate_queries) >= MAX_QUERIES and
@@ -461,15 +466,26 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
         # until a persisted exact response can be settled.
         if os.environ.get("GEO_OUTREACH_OPENAI_WEB_MODEL", "").strip() == WEB_MODEL:
             grounded_provider = grounded_provider or semantic_provider
-            if grounded_provider:
+            if grounded_provider or replay_only:
                 grounded, grounded_reason = measure_grounded(
                     sample, identity, budget=budget, store=store, job_key=job_key,
-                    provider_getter=lambda: grounded_provider,
+                    provider_getter=lambda: grounded_provider, replay_only=replay_only,
                 )
-        exa, exa_reason = _measure_exa(sample, identity, budget=budget, store=store, job_key=job_key, provider=provider)
+        exa, exa_reason = _measure_exa(sample, identity, budget=budget, store=store, job_key=job_key,
+                                      provider=provider, replay_only=replay_only)
+    if trustworthy_adjudication:
+        from app.integration.grounded_visibility import adjudicate_archived_observation
+        grounded = [adjudicate_archived_observation(item, identity, store=store, job_key=job_key,
+                   citation_fetcher=citation_fetcher) for item in grounded]
+        for item in exa:
+            item["target_resolution"] = ("VERIFIED_PRESENT" if item.get("target_appeared") is True else
+                                         "VERIFIED_ABSENT" if item.get("target_appeared") is False else "FAILED")
     observations = grounded + exa
     report = create_report_evidence(discovery, observations, reason=exa_reason,
                                    grounded_reason=grounded_reason, include_legacy_edits=False)
+    if trustworthy_adjudication:
+        for item in report["visibility"]["observations"]:
+            item.setdefault("target_resolution", "UNSAMPLED")
     competed = report["competitors"]
     competitor_pages = collect_competitor_pages(competed, store=store, job_key=job_key, crawler=competitor_crawler) if competed else []
     measured = [item for item in observations if item.get("status") == "MEASURED"]
@@ -477,8 +493,8 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
     progress["competitor_websites"] = "VERIFIED" if competitor_pages else "UNAVAILABLE"
     analysis_reason = None
     findings, edits, quotes = [], [], {}
-    if (semantic_provider is not None and measured and compact
-            and not budget.has_unsettled_provider() and semantic is not None):
+    if ((semantic_provider is not None or replay_only) and measured and compact
+            and (not budget.has_unsettled_provider() or replay_only) and semantic is not None):
         payload = {
             **context, "verified_facts": understood["facts"], "frozen_queries": sample,
             "uncertain_or_conflicting_information": understood["uncertainties"],
@@ -498,7 +514,7 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
 
         }
         analysis, analysis_reason = run_stage("analysis", payload, provider=semantic_provider,
-                                              budget=budget, store=store, job_key=job_key)
+                                              budget=budget, store=store, job_key=job_key, replay_only=replay_only)
         if analysis:
             findings, edits, quotes = validate_analysis(analysis, pages, sample, observations, competed, competitor_pages)
     else:
@@ -515,7 +531,8 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
     report.update({
         "business_understanding": understanding, "competitor_evidence": competitor_pages,
         "semantic_analysis": {"method": "evidence_bound_llm", "status": progress["semantic_analysis"], "reason": analysis_reason},
-        "research_progress": {**progress, "unsettled_provider": budget.has_unsettled_provider()},
+        "research_progress": {**progress, "unsettled_provider": budget.has_unsettled_provider() and not replay_only,
+                              "unsettled_controlled_samples": replay_only},
         "provider_budget": budget.public_spending_summary(),
         "findings": findings, "recommendations": edits,
     })
@@ -528,7 +545,13 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
         issues.append("No measured competitor website evidence could be independently verified.")
     elif not any(competitor_page_ids & set(finding["competitor_evidence_ids"]) for finding in findings):
         issues.append("Substantive GEO findings must use an independently verified competitor page.")
-    if budget.has_unsettled_provider():
+    if budget.has_unsettled_provider() and not replay_only:
         issues.append("A paid provider request is unresolved. Resume from saved evidence without issuing a duplicate request.")
     report["quality"] = {"status": "INCOMPLETE_DRAFT" if issues else "READY_FOR_ADMIN_REVIEW", "issues": issues}
     return report
+
+
+def recover_business_evidence(discovery, **kwargs):
+    """Use durable source-bound research rather than a new report-only execution."""
+    from app.integration.evidence_recovery import recover_business_evidence as recover
+    return recover(discovery, **kwargs)

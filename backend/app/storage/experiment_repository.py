@@ -335,7 +335,10 @@ class ExperimentRepository:
             selected_document = next((doc for doc in documents if doc.rank == selected_document_rank), None)
             if selected_document is None:
                 raise ValueError("Selected document is missing from the persisted query evidence")
-            ExperimentEvaluationPipeline().evaluate_outputs(strategy_outputs, selected_document=selected_document)
+            ExperimentEvaluationPipeline().evaluate_outputs(
+                strategy_outputs, selected_document=selected_document,
+                zero_without_any_citations=experiment.dataset_name == "outreach_controlled_intervention_v1",
+            )
         experiment_query = (
             self.db.query(ExperimentQuery)
             .filter(ExperimentQuery.experiment_id == experiment.id,
@@ -736,7 +739,7 @@ class ExperimentRepository:
         self.db.refresh(run)
         return run
 
-    def mark_completed(self, experiment: Experiment):
+    def mark_completed(self, experiment: Experiment, *, collect_training_samples: bool = True):
         results = [
             result
             for query in experiment.queries
@@ -769,8 +772,9 @@ class ExperimentRepository:
 
         self.db.commit()
         self.db.refresh(experiment)
-        self._collect_predictor_training_samples(experiment)
-        self._collect_teacher_training_samples(experiment)
+        if collect_training_samples:
+            self._collect_predictor_training_samples(experiment)
+            self._collect_teacher_training_samples(experiment)
 
     def store_calibrated_subjective_metrics(
         self,

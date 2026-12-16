@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import hashlib
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -416,21 +417,141 @@ def _business_consent(profile):
     }
 
 
+def _controlled_export_references(adapter, profile, report):
+    """Index actual fixed questions/results without inventing a deployment."""
+    from app.integration.contracts import validate_record
+
+    cert = report.get("controlled_intervention") or {}
+    if cert.get("status") != "COMPLETE":
+        return {}, None, None, None
+    bound = {name: profile[name] for name in ("source_profile_id", "source_profile_version", "property_id")}
+    found = next((edit for edit in report.get("recommendations") or []
+                  if edit.get("id") == cert["recommendation_id"]), None)
+    if not found:
+        raise ResearchPipelineBlocked("Controlled experimental result has no exact intervention in the report.")
+
+    def persist(record_type, ident, **values):
+        existing = adapter.store.get_record(ident)
+        record = {"contract_version": "geo-research-integration/v1", "schema_version": "geo-research-integration/v1",
+                  "record_type": record_type, "record_id": ident, **bound, **values,
+                  "created_at": existing["created_at"] if existing else utc_now(),
+                  "provenance": {"source_system": "geo-engine", "protocol": cert["protocol"]}}
+        if record_type == "evaluation_question_set":
+            validate_record(record_type, record)
+        if not existing:
+            adapter.store.append(record_type, record)
+        if adapter.store.get_record(ident) != record:
+            raise ResearchPipelineBlocked("Controlled experiment reference differs from its durable artifact.")
+        return record
+
+    suffix = cert["plan_sha256"]
+    questions = persist("evaluation_question_set", "outreach-controlled-questions:" + suffix,
+                        questions=[{"question_id": cert["query_id"], "text": cert["query_text"],
+                                    "source": "frozen_observed_business_discovery"}],
+                        settings=cert["settings"], plan_sha256=suffix)
+    original = [row for row in cert["samples"] if row["condition"] == "original"]
+    if len(original) != 2:
+        raise ResearchPipelineBlocked("Controlled baseline is missing its two observed answers.")
+    baseline = adapter.record_baseline(
+        profile=profile, experiment_id=cert["experiment_id"],
+        results={"provider": "chatgpt", "model": cert["model"], "model_calls": len(original),
+                 "observation_kind": "controlled_original_condition", "results": original,
+                 "query_id": cert["query_id"], "status": "MEASURED", "plan_sha256": suffix},
+    )
+    baseline = adapter.store.get_record(baseline["record_id"])
+    if (not baseline or any(baseline.get(k) != v for k, v in bound.items())
+            or (baseline.get("results") or {}).get("plan_sha256") != suffix
+            or (baseline.get("results") or {}).get("results") != original):
+        raise ResearchPipelineBlocked("Controlled baseline is not bound to the exact experiment.")
+    experiment = persist("controlled_intervention_reference", "outreach-controlled-result:" + suffix,
+                         experiment_id=cert["experiment_id"], plan_sha256=suffix, query_id=cert["query_id"],
+                         question_set_record_id=questions["record_id"], baseline_record_id=baseline["record_id"],
+                         status=cert["status"], result=cert)
+    strategy = {"rank": 1, "strategy_id": "controlled_edit", "recommendation_id": cert["recommendation_id"],
+                "evidence_refs": found.get("evidence_ids") or [], "controlled_experiment_id": cert["experiment_id"],
+                "experiment_reference": experiment["record_id"], "plan_sha256": suffix}
+    return {"strategies": [strategy]}, {"fixed": questions["record_id"], "query_ids": [cert["query_id"]]}, {
+        "record_id": baseline["record_id"], "experiment_id": cert["experiment_id"], "kind": "controlled_original_condition",
+    }, {"record_id": experiment["record_id"], "experiment_id": cert["experiment_id"], "plan_sha256": suffix}
+
+
 def _business_research_result(adapter, imported, profile, source_version, audit, job_key, store, discovery,
-                              *, report_version, automatic_authorized=False):
+                              *, report_version, automatic_authorized=False, source_checkpoint=None):
     from app.experiment.token_usage_profiler import active_outreach_budget
-    from app.integration.visibility_quality import BUSINESS_REPORT_VERSION, measure_report_visibility
+    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION, LEGACY_BUSINESS_VERSION
+    from app.integration.visibility_quality import measure_report_visibility
 
     bound = _business_consent(profile)
     if not all(bound.values()) or not str(bound["scope_website"]).startswith("https://"):
         raise ResearchPipelineBlocked("Business research requires a complete exact consent binding")
-    report = measure_report_visibility(discovery, budget=active_outreach_budget(), store=store, job_key=job_key,
-                                       automatic_authorized=automatic_authorized)
-    if report_version == BUSINESS_REPORT_VERSION and report.get("research_progress", {}).get("unsettled_provider"):
+    budget = active_outreach_budget()
+    controlled = report_version == EXPERIMENT_BUSINESS_VERSION
+    if source_checkpoint is not None and not controlled:
+        raise ResearchPipelineBlocked("Only the controlled revision can adopt an immutable v3 source checkpoint.")
+    if controlled and budget is None:
+        raise ResearchPipelineBlocked("Controlled intervention requires an authorized durable budget.")
+    prior = {}
+    if source_checkpoint is not None:
+        prior = source_checkpoint.get("result") or {}
+        if (source_checkpoint.get("job_key") != f"outreach-v2:{bound['invitation_id']}:{LEGACY_BUSINESS_VERSION}"
+                or source_checkpoint.get("audit_id") != audit.id or prior.get("audit_id") != audit.id
+                or prior.get("report_version") != LEGACY_BUSINESS_VERSION
+                or prior.get("source_profile_id") != imported["source_profile_id"]
+                or prior.get("property_id") != audit.property_id or prior.get("consent_evidence") != bound):
+            raise ResearchPipelineBlocked("Legacy baseline does not match the exact business and consent.")
+    input_id = "outreach-controlled-input:" + hashlib.sha256(job_key.encode()).hexdigest()[:24]
+    input_binding = {"job_key": job_key, "audit_id": audit.id, "consent": bound,
+                     "source_profile_version": source_version, "prior_result_id": prior.get("record_id")}
+    input_checkpoint = store.get_record(input_id) if controlled else None
+    if controlled:
+        budget.authorize_business_v3()
+    if input_checkpoint is not None:
+        payload = input_checkpoint.get("report")
+        fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if (input_checkpoint.get("binding") != input_binding or input_checkpoint.get("report_sha256") != fingerprint
+                or not isinstance(payload, dict)):
+            raise ResearchPipelineBlocked("Saved experimental input does not match the exact research job.")
+        report = deepcopy(payload)
+    elif source_checkpoint is not None:
+        from app.integration.semantic_research import recover_business_evidence
+
+        report = recover_business_evidence(
+            discovery, store=store, job_key=job_key, source_checkpoint=source_checkpoint,
+            budget=budget, enable_new_work=True,
+        )
+    else:
+        report = measure_report_visibility(
+            discovery, budget=budget, store=store, job_key=job_key, automatic_authorized=automatic_authorized,
+        )
+    if controlled and input_checkpoint is None and not budget.has_unsettled_provider():
+        fingerprint = hashlib.sha256(json.dumps(report, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        saved = {"record_id": input_id, "binding": input_binding,
+                 "report_sha256": fingerprint, "report": deepcopy(report)}
+        store.append("outreach_controlled_input", saved)
+        if store.get_record(input_id) != saved:
+            raise ResearchPipelineBlocked("Controlled input could not be persisted before model execution.")
+    if controlled:
+        pending = budget.has_unsettled_provider()
+        report.setdefault("research_progress", {})["unsettled_provider"] = pending
+    if controlled and (not pending or (input_checkpoint is not None and budget.only_unsettled_controlled_samples())):
+        from app.integration.controlled_intervention import run_controlled_intervention
+
+        intervention = run_controlled_intervention(adapter.db, report, audit, store=store, job_key=job_key, budget=budget)
+        report["controlled_intervention"] = intervention
+        report.setdefault("research_progress", {})["controlled_intervention"] = intervention["status"]
+        report["research_progress"]["unsettled_provider"] = budget.has_unsettled_provider()
+        report["provider_budget"] = budget.public_spending_summary()
+        if intervention["status"] != "COMPLETE":
+            issue = "A valid paired controlled intervention was not completed: " + str(intervention.get("reason") or "unknown")
+            report.setdefault("quality", {}).setdefault("issues", []).append(issue)
+            report["quality"]["status"] = "INCOMPLETE_DRAFT"
+    if report_version in {LEGACY_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSION} and report.get("research_progress", {}).get("unsettled_provider"):
         return {"status": "BLOCKED_CONFIGURATION",
                 "error": "A provider request is unresolved; reconcile its persisted stage before resuming."}
+    updated_profile = {**imported, "source_profile_version": source_version}
+    strategies, question_ref, baseline_ref, intervention_ref = _controlled_export_references(adapter, updated_profile, report)
     result = adapter.export_research_result(
-        profile={**imported, "source_profile_version": source_version},
+        profile=updated_profile,
         audit_reference={
             "record_id": f"audit-result:{audit.id}",
             "audit_id": audit.id, "property_id": audit.property_id,
@@ -440,19 +561,22 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
                 "evidence_hash": item.get("content_sha256"),
             } for item in report["pages"]],
         },
-        strategies={}, question_set_reference=None, baseline_reference=None,
+        strategies=strategies, question_set_reference=question_ref, baseline_reference=baseline_ref,
         research_details={
             "report_version": report_version,
             "record_id": f"research-result:{imported['source_profile_id']}:{source_version}",
             "consent_evidence": bound, "audit_id": audit.id,
+            "prior_business_result_version": ((source_checkpoint or {}).get("result") or {}).get("source_profile_version"),
             "site": bound["scope_website"],
             "research_scope": "public_website_analysis",
+            "controlled_intervention_reference": intervention_ref,
             "report_evidence": report,
             "limitations": report["limitations"],
         },
     )
     return {"status": "COMPLETED", "idempotent": False, "property_id": audit.property_id,
-            "audit_id": audit.id, "experiment_id": None, "result": result}
+            "audit_id": audit.id, "experiment_id": (report.get("controlled_intervention") or {}).get("experiment_id"),
+            "result": result}
 
 
 def run_owner_research_pipeline(
@@ -468,6 +592,7 @@ def run_owner_research_pipeline(
     report_version: str | None = None,
     discovery_evidence: dict[str, Any] | None = None,
     automatic_authorized: bool = False,
+    source_checkpoint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run real model research against an existing, consented Audit opportunity.
 
@@ -496,10 +621,11 @@ def run_owner_research_pipeline(
         raise ResearchPipelineBlocked("consented profile does not map to its handed-off GEO property")
     source_id = imported["source_profile_id"]
     source_version = imported["source_profile_version"]
-    from app.integration.visibility_quality import BUSINESS_REPORT_VERSION, REPORT_VERSION
-    if report_version not in {None, REPORT_VERSION, BUSINESS_REPORT_VERSION}:
+    from app.integration.business_versions import BUSINESS_VERSIONS
+    from app.integration.visibility_quality import REPORT_VERSION
+    if report_version not in {None, REPORT_VERSION, *BUSINESS_VERSIONS}:
         raise ResearchPipelineBlocked("Unsupported business research version")
-    if report_version == BUSINESS_REPORT_VERSION and not automatic_authorized:
+    if report_version in BUSINESS_VERSIONS and not automatic_authorized:
         raise ResearchPipelineBlocked("Business v3 requires trusted durable admission")
     if report_version is not None:
         invitation_id = str(profile.get("invitation_id") or "")
@@ -540,6 +666,7 @@ def run_owner_research_pipeline(
         return _business_research_result(
             adapter, imported, profile, source_version, audit, job_key, durable_store,
             discovery_evidence or {}, report_version=report_version, automatic_authorized=automatic_authorized,
+            source_checkpoint=source_checkpoint,
         )
     opportunity = next((item for item in audit.recommendations if item.id == opportunity_id), None)
     if opportunity is None:

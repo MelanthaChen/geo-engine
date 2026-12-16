@@ -253,6 +253,31 @@ class NewWebsiteValidationBuilder:
             },
         }
 
+    @classmethod
+    def freeze_controlled_context(cls, *, target, references, audit_id):
+        """Use only immutable captured excerpts; do not retrieve or invent sources.
+
+        This paired intervention may have fewer than five sources. It is not
+        the original Princeton top-five benchmark and keeps that requirement intact.
+        """
+        rows, seen = [], set()
+        for rank, row in enumerate([target, *references[:4]], 1):
+            url, content = row.get("url"), row.get("content")
+            key = canonical_url_identity(url) if isinstance(url, str) else None
+            if (not key or key in seen or not isinstance(content, str) or not content.strip()
+                    or not row.get("evidence_id") or not row.get("captured_at") or not row.get("snapshot_sha256")):
+                raise NewWebsiteValidationError("Experimental context has incomplete or duplicate evidence.")
+            seen.add(key)
+            rows.append({**row, "rank": rank, "is_optimization_target": rank == 1,
+                         "source_role": "audited_target" if rank == 1 else "reference",
+                         "source_audit_id": audit_id, "retrieved_at": row["captured_at"],
+                         "retrieval_provider": "frozen_verified_website_capture",
+                         "query_policy_version": "outreach-controlled-intervention/v1",
+                         "content_sha256": cls._sha256(content)})
+        if len(rows) < 2:
+            raise NewWebsiteValidationError("At least one relevant verified comparison source is required.")
+        return rows
+
     def _build_demo_pack(self, audit, recommendation) -> dict:
         target_url = audit.base_url
         target = extract_page(fetch_page(target_url, timeout_seconds=20))
