@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib,json,os,re
 from datetime import datetime,timezone,timedelta
 from urllib.parse import urlparse
-from sqlalchemy import MetaData,Table,Column,String,Text,Integer,func,or_,select,text
+from sqlalchemy import MetaData,Table,Column,String,Text,Integer,or_,select,text
 
 from app.integration.business_versions import (
     BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
-    LEGACY_BUSINESS_VERSION, business_checkpoint_predecessor,
+    EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION, LEGACY_BUSINESS_VERSION,
+    business_checkpoint_predecessor,
 )
 from app.integration.discovery_evidence import build_discovery_evidence
 
@@ -310,10 +311,13 @@ def _admit_v3(db, key, profile, *, mode):
         if not 1 <= cap <= 10:
             raise ValueError("The daily business research admission limit must be between one and ten")
         midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        accepted = db.scalar(select(func.count()).select_from(job_table).where(
+        today = db.execute(select(job_table.c.id).where(
             or_(*(job_table.c.id.endswith(":" + item, autoescape=True) for item in BUSINESS_VERSIONS)),
-            job_table.c.created_at >= midnight))
-        if accepted >= cap:
+            job_table.c.created_at >= midnight)).scalars()
+        # A bounded continuation is not a new participant admission. Count
+        # distinct invitation roots under the same cross-process admission lock.
+        accepted = {value.rsplit(":", 1)[0] for value in today}
+        if base not in accepted and len(accepted) >= cap:
             raise ValueError("The configured daily business research admission limit has been reached")
         insert_once(db, job_table, dict(id=key,request_hash=digest,profile=payload,
             status="QUEUED",created_at=now(),updated_at=now()))
@@ -483,8 +487,25 @@ def advance(db,key):
                             source_checkpoint = {"job_key": parent_key, "result": source_result,
                                                  "audit_id": parent["audit_id"]}
                             if version == EXPERIMENT_BUSINESS_VERSION:
+                                controlled = source_result["report_evidence"].get("controlled_intervention") or {}
+                                if (controlled.get("status") != "COMPLETE" or type(parent["experiment_id"]) is not int
+                                        or parent["experiment_id"] != controlled.get("experiment_id")):
+                                    raise ValueError("The paid paired samples are not a completed exact experiment checkpoint")
+                                source_checkpoint["experiment_id"] = parent["experiment_id"]
+                                pilot_key = f"{base}:{EXPERIMENT_PILOT_VERSION}"
+                                pilot = db.execute(select(job_table).where(job_table.c.id == pilot_key)).mappings().first()
+                                if pilot:
+                                    pilot_profile = {k: v for k, v in json.loads(pilot["profile"]).items() if k not in excluded}
+                                    if (pilot["status"] != "COMPLETED" or pilot["audit_id"] != parent["audit_id"]
+                                            or pilot["property_id"] != parent["property_id"]
+                                            or encoded(pilot_profile) != encoded(requested)):
+                                        raise ValueError("The earlier pilot budget cannot be bound to this exact case")
+                                    source_checkpoint["pilot_budget_key"] = pilot_key
+                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION}:
                                 legacy_key = f"{base}:{LEGACY_BUSINESS_VERSION}"
                                 legacy = db.execute(select(job_table).where(job_table.c.id == legacy_key)).mappings().first()
+                                if legacy and version == EXPERIMENT_BUSINESS_VERSION and not source_checkpoint.get("pilot_budget_key"):
+                                    raise ValueError("The intermediate experimental budget could not be recovered")
                                 if legacy:
                                     earlier = {k: v for k, v in json.loads(legacy["profile"]).items() if k not in excluded}
                                     legacy_result = json.loads(legacy["result"]) if legacy["result"] else None
@@ -538,6 +559,7 @@ def advance(db,key):
                         active_budget.inherit_business_checkpoint(
                             source_checkpoint["job_key"],
                             legacy_source_key=(source_checkpoint.get("legacy_source") or {}).get("job_key"),
+                            pilot_source_key=source_checkpoint.get("pilot_budget_key"),
                         )
                     outcome = run_owner_research_pipeline(
                         db, profile={**profile, "property_id": property_id}, store_root=".unused",

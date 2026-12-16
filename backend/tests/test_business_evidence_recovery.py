@@ -131,3 +131,48 @@ class RecoveryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_semantic_completion_keeps_exact_trial_and_does_not_remeasure():
+    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION
+    from unittest.mock import patch, Mock
+    db, discovery, parent, rows = build_source()
+    report = recover_business_evidence(discovery, store=db, job_key=NEW, source_checkpoint=parent,
+                                       citation_fetcher=lambda url: None)
+    trial = {"experiment_id": 101, "status": "COMPLETE", "samples": [], "recommendation_id": "tested"}
+    tested = {"id": "tested", "page_url": discovery["pages"][0]["url"], "proposed_copy": "Do not change."}
+    report.update(controlled_intervention=trial, recommendations=[tested], competitor_evidence=[{
+        "id": "reviewed", "query_id": report["queries"][2]["id"], "provider_evidence_ids": ["c1"],
+        "status": "VERIFIED", "url": "https://example.org", "excerpt": "A separate breakfast area."}])
+    source = dict(parent["result"], report_version=EXPERIMENT_REPAIR_VERSION,
+                  report_evidence=deepcopy(report), record_id="saved-research:paired")
+    db.append("research_result_export", source)
+    source_checkpoint = dict(parent, result=source, experiment_id=101,
+                             job_key="outreach-v2:inv-fixture:" + EXPERIMENT_REPAIR_VERSION)
+    key = "outreach-v2:inv-fixture:" + EXPERIMENT_BUSINESS_VERSION
+    budget = Mock(job_key=key)
+    budget.has_unsettled_provider.return_value = False
+    def final_stage(stage, payload, **kwargs):
+        assert stage == "analysis"
+        assignment = payload["assignments"][0]
+        assert assignment["page_id"] == "p2"
+        quotes = payload["sources"]
+        source = next(i for i, quote in enumerate(quotes) if "Owl House Inn offers guest rooms" in quote["quote"])
+        return {"proposals": [{
+            "assignment": 0, "anchor": 0, "support": [0, source],
+            "copy": "Owl House Inn offers guest rooms in Example Harbor, Maine. Breakfast is served every morning in the dining room. Start your morning in the dining room with breakfast at Owl House Inn.",
+            "placement": "Replace this paragraph.", "implementation": "Update the opening text.",
+            "rationale": "The breakfast query concerns where to dine.", "priority": "Medium", "effort": "Low",
+            "problem": "Repetitive opening.", "observation": "Diners have to read repeated descriptions.",
+            "validation": "Repeat on OpenAI API: " + assignment["exact_query"]}]}, None
+    with patch("app.integration.evidence_recovery.run_stage", side_effect=final_stage), \
+         patch("app.integration.evidence_recovery.measure_grounded", side_effect=AssertionError):
+        result = recover_business_evidence(discovery, store=db, job_key=key, source_checkpoint=source_checkpoint,
+                                            citation_fetcher=listing, budget=budget, enable_new_work=True,
+                                            semantic_provider=object())
+    assert result["recovery"]["grounded_resolved"] == 3
+    assert result["controlled_intervention"] == trial
+    assert result["recommendations"][0] == tested
+    assert result["recommendations"][1]["experimental_support"] == "UNTESTED_HYPOTHESIS"
+    assert result["semantic_analysis"]["status"] == "VALIDATED"
+    assert source["report_evidence"] == report

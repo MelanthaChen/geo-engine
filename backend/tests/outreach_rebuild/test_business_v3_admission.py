@@ -123,3 +123,18 @@ def test_v2_controlled_experiment_requires_exact_completed_v1(db, monkeypatch):
     before = get_job(db, pilot)
     assert submit_versioned(db, follow, selector)["status"] == "QUEUED"
     assert get_job(db, pilot) == before
+
+
+def test_same_invitation_revision_does_not_consume_another_admission(db):
+    original = profile()
+    pilot = "outreach-v2:inv-a:business-v3-experiment-v1"
+    follow = "outreach-v2:inv-a:business-v3-experiment-v2"
+    versioned = {**original, "report_version": "business-v3-experiment-v1"}
+    submit_business(db, pilot, versioned)
+    update(db, pilot, property_id=9, audit_id=12, status="COMPLETED")
+    binding = {"report_version": "business-v3-experiment-v2", "invitation_id": original["invitation_id"],
+               "profile_id": original["profile_id"], "website": original["identity"]["website"],
+               "submission_id": original["consent"]["submission_id"]}
+    assert submit_versioned(db, follow, binding)["status"] == "QUEUED"
+    with pytest.raises(ValueError, match="daily"):
+        submit_business(db, "outreach-v2:inv-new:business-v3", profile("inv-new"))

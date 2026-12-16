@@ -178,3 +178,65 @@ def test_v2_tests_a_validated_same_page_alternate_without_upgrading_delivery():
         invalid = deepcopy(prior)
         invalid["experimental_findings"].clear()
         assert build_plan(invalid, audit, job_key=key) is None
+
+
+
+def test_followup_exports_same_paid_experiment_without_replaying(monkeypatch):
+    import pytest
+    from app.integration import semantic_research, controlled_intervention
+    from app.integration.adapter import GeoResearchIntegrationAdapter
+    from app.integration.business_versions import EXPERIMENT_REPAIR_VERSION, EXPERIMENT_BUSINESS_VERSION
+    from app.integration.research_pipeline import (
+        _business_research_result, _controlled_export_references, _checked_paired_parent,
+        _preserve_paired_edit, ResearchPipelineBlocked,
+    )
+    from app.experiment import token_usage_profiler
+
+    database = create_engine("sqlite://")
+    Base.metadata.create_all(database)
+    with Session(database) as db:
+        audit, report = setup(db)
+        store, budget, provider = Store(), Budget(), Provider()
+        key = KEY.removesuffix("v1") + "v2"
+        report["limitations"] = []
+        cert = run_controlled_intervention(db, report, audit, store=store, job_key=key, budget=budget, provider=provider)
+        assert cert["status"] == "COMPLETE"
+        report["controlled_intervention"] = cert
+        adapter = GeoResearchIntegrationAdapter(db, "", store=store)
+        profile = {"source_profile_id": "inn", "source_profile_version": "v2", "property_id": audit.property_id}
+        consent = {"invitation_id": "inv-tested", "submission_id": "sub", "scope_website": SITE}
+        strategies, questions, baseline, intervention = _controlled_export_references(adapter, profile, report)
+        prior = {**profile, "report_version": EXPERIMENT_REPAIR_VERSION, "audit_id": audit.id, "record_id": "prior",
+                 "consent_evidence": consent, "report_evidence": report, "strategies": strategies["strategies"],
+                 "question_set_reference": questions, "baseline_reference": baseline,
+                 "controlled_intervention_reference": intervention}
+        checkpoint = {"job_key": key, "result": prior, "experiment_id": cert["experiment_id"], "audit_id": audit.id}
+        monkeypatch.setattr(token_usage_profiler, "active_outreach_budget", lambda: budget)
+        budget.authorize_business_v3 = lambda: None
+        budget.has_unsettled_provider = lambda: False
+        budget.public_spending_summary = lambda: {}
+        monkeypatch.setattr(controlled_intervention, "run_controlled_intervention",
+                            lambda *args, **kwargs: pytest.fail("duplicate paid work"))
+        monkeypatch.setattr(semantic_research, "recover_business_evidence", lambda *args, **kwargs: deepcopy(report))
+        request = {"invitation_id": "inv-tested", "consent": consent}
+        for _ in range(2):
+            output = _business_research_result(
+                adapter, profile, request, "v3", audit, key.removesuffix("v2") + "v3", store, {},
+                report_version=EXPERIMENT_BUSINESS_VERSION, source_checkpoint=checkpoint,
+            )
+            assert output["experiment_id"] == cert["experiment_id"]
+            result = output["result"]
+            assert result["report_evidence"]["controlled_intervention"] == cert
+            assert result["baseline_reference"] == baseline
+            assert result["controlled_intervention_reference"] == intervention
+            assert result["source_profile_version"] == "v3"
+            assert store[baseline["record_id"]]["source_profile_version"] == "v2"
+        changed = deepcopy(report)
+        changed["recommendations"][0]["placement"] = "Replace a different paragraph"
+        with pytest.raises(ResearchPipelineBlocked):
+            _preserve_paired_edit(prior, changed, cert)
+        sample = next(k for k in store if k.startswith("outreach-controlled-sample:"))
+        store[sample]["answer"] = "different"
+        with pytest.raises(ResearchPipelineBlocked):
+            _checked_paired_parent(store, checkpoint)
+        assert len(provider.prompts) == 4

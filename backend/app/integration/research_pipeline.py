@@ -480,6 +480,73 @@ def _controlled_export_references(adapter, profile, report):
     }, {"record_id": experiment["record_id"], "experiment_id": cert["experiment_id"], "plan_sha256": suffix}
 
 
+def _checked_paired_parent(store, checkpoint):
+    """Read the immutable parent experiment; a semantic follow-up cannot resample it."""
+    from app.integration.controlled_intervention import SCHEDULE, _fingerprint, _hash
+
+    prior = checkpoint["result"]
+    cert = prior["report_evidence"].get("controlled_intervention") or {}
+    experiment_id = checkpoint.get("experiment_id")
+    digest = cert.get("plan_sha256")
+    if (cert.get("status") != "COMPLETE" or type(experiment_id) is not int or experiment_id <= 0
+            or cert.get("experiment_id") != experiment_id or not isinstance(digest, str) or len(digest) != 64):
+        raise ResearchPipelineBlocked("A settled paired experiment is required for a semantic follow-up.")
+    snapshot = store.get_record("outreach-controlled-plan:" + _hash(checkpoint["job_key"])[:24]) or {}
+    plan = snapshot.get("plan") or {}
+    if (snapshot.get("plan_sha256") != digest or _fingerprint(plan) != digest
+            or plan.get("job_key") != checkpoint["job_key"] or plan.get("audit_id") != checkpoint["audit_id"]
+            or any(plan.get(key) != cert.get(key) for key in (
+                "query_id", "query_text", "model", "settings", "target_url", "recommendation_id",
+                "original_sha256", "treatment_sha256"))
+            or (plan.get("rewrite_plan") or {}).get("proposed_copy_sha256") != cert.get("proposed_copy_sha256")):
+        raise ResearchPipelineBlocked("The prior intervention does not match the exact frozen plan.")
+    samples = cert.get("samples") or []
+    if ([(row.get("pair_index"), row.get("condition")) for row in samples] != list(SCHEDULE)
+            or len({row.get("provider_response_id") for row in samples}) != len(SCHEDULE)):
+        raise ResearchPipelineBlocked("Incomplete or duplicate paired samples in the parent result.")
+    for row in samples:
+        arm = row["condition"]
+        sid = _fingerprint([digest, row["pair_index"], arm, _hash(plan["prompts"][arm])])
+        saved = store.get_record("outreach-controlled-sample:" + sid) or {}
+        if (saved.get("sample_id") != sid or saved.get("experiment_id") != experiment_id
+                or saved.get("finish_reason") != "stop" or not saved.get("provider_response_id")
+                or any(saved.get(k) != row.get(k) for k in ("answer", "model", "provider_response_id", "captured_at"))):
+            raise ResearchPipelineBlocked("A paid comparison differs from its persisted response.")
+    links = (prior.get("controlled_intervention_reference") or {}, prior.get("baseline_reference") or {},
+             prior.get("question_set_reference") or {})
+    exp, baseline, questions = (store.get_record(key) or {} for key in (
+        "outreach-controlled-result:" + digest, f"baseline:{prior['source_profile_id']}:{experiment_id}",
+        "outreach-controlled-questions:" + digest))
+    if (any(any(r.get(k) != prior.get(k) for k in ("source_profile_id", "source_profile_version", "property_id"))
+            for r in (exp, baseline, questions))
+            or exp.get("result") != cert or exp.get("experiment_id") != experiment_id
+            or exp.get("baseline_record_id") != baseline.get("record_id")
+            or exp.get("question_set_record_id") != questions.get("record_id")
+            or (baseline.get("results") or {}).get("results") != [r for r in samples if r["condition"] == "original"]
+            or questions.get("plan_sha256") != digest
+            or (links[0].get("record_id"), links[1].get("record_id"), links[2].get("fixed"))
+            != (exp.get("record_id"), baseline.get("record_id"), questions.get("record_id"))):
+        raise ResearchPipelineBlocked("The original experiment references are incomplete or inconsistent.")
+    return deepcopy(cert)
+
+
+def _preserve_paired_edit(prior, report, certificate):
+    """Allow new analysis, but never transfer results to different copy or placement."""
+    def tested_edit(source):
+        matches = [e for e in source.get("recommendations") or [] if e.get("id") == certificate["recommendation_id"]]
+        if len(matches) != 1:
+            raise ResearchPipelineBlocked("The exact tested intervention must be present once.")
+        return matches[0]
+
+    before = tested_edit(prior["report_evidence"])
+    after = tested_edit(report)
+    if (any(before.get(key) != after.get(key) for key in (
+            "page_url", "section", "original_quote", "placement", "proposed_copy", "related_query_ids"))
+            or hashlib.sha256(after["proposed_copy"].encode()).hexdigest() != certificate["proposed_copy_sha256"]):
+        raise ResearchPipelineBlocked("The exact tested edit was changed during semantic completion.")
+    report["controlled_intervention"] = deepcopy(certificate)
+
+
 def _business_research_result(adapter, imported, profile, source_version, audit, job_key, store, discovery,
                               *, report_version, automatic_authorized=False, source_checkpoint=None):
     from app.experiment.token_usage_profiler import active_outreach_budget
@@ -508,6 +575,8 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
                 or prior.get("source_profile_id") != imported["source_profile_id"]
                 or prior.get("property_id") != audit.property_id or prior.get("consent_evidence") != bound):
             raise ResearchPipelineBlocked("Legacy baseline does not match the exact business and consent.")
+    preserved = (_checked_paired_parent(store, source_checkpoint)
+                 if source_checkpoint is not None and report_version == EXPERIMENT_BUSINESS_VERSION else None)
     input_id = "outreach-controlled-input:" + hashlib.sha256(job_key.encode()).hexdigest()[:24]
     input_binding = {"job_key": job_key, "audit_id": audit.id, "consent": bound,
                      "source_profile_version": source_version, "prior_result_id": prior.get("record_id")}
@@ -532,6 +601,8 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
         report = measure_report_visibility(
             discovery, budget=budget, store=store, job_key=job_key, automatic_authorized=automatic_authorized,
         )
+    if preserved is not None:
+        _preserve_paired_edit(prior, report, preserved)
     if controlled and input_checkpoint is None and not budget.has_unsettled_provider():
         fingerprint = hashlib.sha256(json.dumps(report, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         saved = {"record_id": input_id, "binding": input_binding,
@@ -545,7 +616,9 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
     if controlled and (not pending or (input_checkpoint is not None and budget.only_unsettled_controlled_samples())):
         from app.integration.controlled_intervention import bind_selected_intervention, run_controlled_intervention
 
-        intervention = run_controlled_intervention(adapter.db, report, audit, store=store, job_key=job_key, budget=budget)
+        intervention = preserved if preserved is not None else run_controlled_intervention(
+            adapter.db, report, audit, store=store, job_key=job_key, budget=budget,
+        )
         if (report_version == EXPERIMENT_BUSINESS_VERSION and intervention["status"] == "COMPLETE"
                 and not bind_selected_intervention(report, intervention)):
             raise ResearchPipelineBlocked("Measured intervention did not match a validated recommendation revision.")
@@ -561,7 +634,9 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
         return {"status": "BLOCKED_CONFIGURATION",
                 "error": "A provider request is unresolved; reconcile its persisted stage before resuming."}
     updated_profile = {**imported, "source_profile_version": source_version}
-    strategies, question_ref, baseline_ref, intervention_ref = _controlled_export_references(adapter, updated_profile, report)
+    # Immutable experiment artifacts belong to the version that paid for and executed them.
+    reference_profile = {**updated_profile, "source_profile_version": prior["source_profile_version"]} if preserved else updated_profile
+    strategies, question_ref, baseline_ref, intervention_ref = _controlled_export_references(adapter, reference_profile, report)
     result = adapter.export_research_result(
         profile=updated_profile,
         audit_reference={
@@ -651,7 +726,9 @@ def run_owner_research_pipeline(
             raise ResearchPipelineBlocked("Persisted result does not match the requested business research version")
         if existing.get("consent_evidence") != _business_consent(profile):
             raise ResearchPipelineBlocked("Persisted business report does not match the active consent binding")
-        return {"status": "COMPLETED", "idempotent": True, "property_id": imported["property_id"], "result": existing}
+        saved_experiment = ((existing.get("report_evidence") or {}).get("controlled_intervention") or {})
+        return {"status": "COMPLETED", "idempotent": True, "property_id": imported["property_id"],
+                "experiment_id": saved_experiment.get("experiment_id"), "result": existing}
     if existing:
         baseline = existing.get("baseline") or {}
         if baseline.get("provider") in {None, "CONTROLLED_FIXTURE", "MOCK", "mock"} or int(baseline.get("model_calls") or 0) < 1:
