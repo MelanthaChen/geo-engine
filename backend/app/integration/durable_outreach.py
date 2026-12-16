@@ -8,8 +8,8 @@ from sqlalchemy import MetaData,Table,Column,String,Text,Integer,or_,select,text
 from app.integration.business_versions import (
     BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
     EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
-    EXPERIMENT_DEPTH_LOCKED_VERSION, LEGACY_BUSINESS_VERSION,
-    business_checkpoint_predecessor,
+    EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, LEGACY_BUSINESS_VERSION,
+    REVIEWED_STUDY_ORDER, allowed_reviewed_sources, business_checkpoint_predecessor,
 )
 from app.integration.discovery_evidence import build_discovery_evidence
 
@@ -301,7 +301,7 @@ def _admit_v3(db, key, profile, *, mode):
                 raise ValueError("This versioned key was already bound to a different profile or admission mode")
             return public(current)
         if mode == "routine":
-            if profile.get("report_version") in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
+            if profile.get("report_version") in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION}:
                 raise ValueError("Evidence refinement requires an existing authorized incomplete experiment")
             other_versions = {base, f"{base}:{QUALITY_VERSION}",
                               *(f"{base}:{item}" for item in BUSINESS_VERSIONS)} - {key}
@@ -333,7 +333,7 @@ def _admit_v3(db, key, profile, *, mode):
 
 def submit_business(db, key, profile):
     """Normal consent-bound admission; no legacy job or per-company switch."""
-    if {"_business_admission", "_source_checkpoint"} & profile.keys():
+    if {"_business_admission", "_source_checkpoint", "_case_budget_ceiling_usd", "_source_report_version"} & profile.keys():
         raise ValueError("Admission mode is server-controlled")
     return _admit_v3(db, key, profile, mode="routine")
 
@@ -341,15 +341,30 @@ def submit_business(db, key, profile):
 def submit_versioned(db, key, binding):
     """Opt into one new report without accepting replacement identity or consent."""
     required = {"report_version", "invitation_id", "submission_id", "profile_id", "website"}
-    if set(binding) != required or any(
+    if not required <= binding.keys() or any(
         not isinstance(binding[name], str) or not binding[name].strip() or len(binding[name]) > 500
         for name in required
     ):
         raise ValueError("An exact invitation, submission, profile, website and report version are required")
     version = binding["report_version"]
+    optional = ({"case_budget_ceiling_usd", "source_report_version"} if version == EXPERIMENT_DEPTH_FINAL_VERSION
+                else {"source_report_version"} if version == EXPERIMENT_DEPTH_VERSION else set())
+    if set(binding) - required - optional:
+        raise ValueError("This version does not accept a discretionary funding or predecessor binding")
+    ceiling = binding.get("case_budget_ceiling_usd")
+    if "case_budget_ceiling_usd" in binding and (
+        not isinstance(ceiling, str) or not re.fullmatch(r"[0-5]\.[0-9]{2}", ceiling)
+        or not 0 < float(ceiling) <= 5
+    ):
+        raise ValueError("Enter an explicitly authorized positive ceiling up to USD 5.00")
+    if "source_report_version" in binding and (
+            not isinstance(binding["source_report_version"], str)
+            or binding["source_report_version"] not in allowed_reviewed_sources(version)):
+        raise ValueError("This study cannot continue from the selected report version")
+    predecessor = binding.get("source_report_version") or business_checkpoint_predecessor(version)
     v3 = version in BUSINESS_VERSIONS
     parent_key = _v3_base_key(key, binding) if v3 else versioned_job_parent(key, binding)
-    if predecessor := business_checkpoint_predecessor(version):
+    if predecessor:
         # Controlled upgrades use the exact completed predecessor. New
         # consent-bound registrations enter the active version directly.
         parent_key = f"{parent_key}:{predecessor}"
@@ -366,13 +381,71 @@ def submit_versioned(db, key, binding):
         "profile_id": prior.get("profile_id") or prior.get("source_profile_id"),
         "website": (prior.get("identity") or {}).get("website"),
     }
-    if prior_binding != binding:
+    if prior_binding != {name: binding[name] for name in required}:
         raise ValueError("Versioned request does not match its original invitation, consent, and website")
     # Only a selector is added. The original record is read, never updated.
     if v3:
-        profile = {k: v for k, v in prior.items() if k not in {"_business_admission", "_source_checkpoint"}}
+        profile = {k: v for k, v in prior.items() if k not in {
+            "_business_admission", "_source_checkpoint", "_source_report_version", "_case_budget_ceiling_usd",
+        }}
+        if "source_report_version" in binding:
+            profile["_source_report_version"] = predecessor
+        if ceiling is not None:
+            profile["_case_budget_ceiling_usd"] = ceiling
         return _admit_v3(db, key, {**profile, "report_version": version}, mode="controlled")
     return submit(db, key, {**prior, "report_version": QUALITY_VERSION})
+
+
+def _reviewed_study_lineage(db, base, parent, requested, version, excluded):
+    """Verify the immutable report lineage and find the ledger which owns the original pair."""
+    previous_versions = REVIEWED_STUDY_ORDER[:REVIEWED_STUDY_ORDER.index(version)]
+    keys = {f"{base}:{item}" for item in previous_versions}
+    rows_by_profile_version = {}
+    for row in db.execute(select(job_table).where(job_table.c.id.in_(keys), job_table.c.status=="COMPLETED")).mappings():
+        data = json.loads(row["result"] or "{}")
+        name = row["id"].rpartition(":")[2]
+        if isinstance(data, dict) and data.get("report_version")==name and data.get("source_profile_version"):
+            anchor = data["source_profile_version"]
+            if anchor in rows_by_profile_version:
+                raise ValueError("An earlier result version is not unique")
+            rows_by_profile_version[anchor] = (row,data)
+    head = json.loads(parent["result"] or "{}")
+    evidence = head.get("report_evidence") or {}
+    cert = evidence.get("controlled_intervention") or {}
+    if ((evidence.get("quality") or {}).get("status") != "READY_FOR_ADMIN_REVIEW" or cert.get("status") != "COMPLETE"
+            or type(parent["experiment_id"]) is not int or parent["experiment_id"] != cert.get("experiment_id")):
+        raise ValueError("The extended measurement needs an intact, reviewed-evidence checkpoint")
+    if version == EXPERIMENT_DEPTH_FINAL_VERSION and (
+        ((evidence.get("deep_study") or {}).get("expanded_discovery") or {}).get("status") != "COMPLETE"
+    ):
+        raise ValueError("Final baseline measurement needs the exact completed expanded search cohort")
+    trail, seen = [], set()
+    row, data = parent, head
+    while True:
+        if (row["id"] in seen or row["id"] not in keys or row["status"]!="COMPLETED"
+                or any(row[k]!=parent[k] for k in ("audit_id", "property_id"))
+                or encoded({k:v for k,v in json.loads(row["profile"]).items() if k not in excluded}) != encoded(requested)):
+            raise ValueError("One of the saved study revisions belongs to a different authorization")
+        seen.add(row["id"])
+        trail.append((row,data))
+        source_version = data.get("prior_business_result_version")
+        if not source_version:
+            break
+        if source_version not in rows_by_profile_version:
+            raise ValueError("An earlier paid study revision is unavailable")
+        next_row, next_data = rows_by_profile_version[source_version]
+        if next_data["report_version"] not in allowed_reviewed_sources(data["report_version"]):
+            raise ValueError("The saved report predecessors do not form a valid study chain")
+        row,data = next_row,next_data
+    sealed = next(((r,d) for r,d in reversed(trail)
+                   if r["experiment_id"]==cert["experiment_id"]
+                   and (d.get("report_evidence") or {}).get("controlled_intervention")==cert), None)
+    if not sealed:
+        raise ValueError("The original paired research is no longer available")
+    r,d = sealed
+    return {"reviewed_chain": [r["id"] for r,_ in reversed(trail)],
+            "experiment_id": cert["experiment_id"],
+            "paired_source": {"job_key":r["id"], "result":d, "audit_id":r["audit_id"], "experiment_id":r["experiment_id"]}}
 
 
 def _scoped_audit(db, prop, row, profile, *, v3=False, historical_key=None):
@@ -471,12 +544,17 @@ def advance(db,key):
                     mode = profile.get("_business_admission")
                     if mode not in {"routine", "controlled"}:
                         raise ValueError("Missing durable business admission")
-                    predecessor = business_checkpoint_predecessor(version)
+                    predecessor = profile.get("_source_report_version") or business_checkpoint_predecessor(version)
+                    if profile.get("_source_report_version") and predecessor not in allowed_reviewed_sources(version):
+                        raise ValueError("The saved study predecessor does not match the requested version")
+                    reviewed_path = version == EXPERIMENT_DEPTH_FINAL_VERSION or (
+                        version == EXPERIMENT_DEPTH_VERSION and predecessor == EXPERIMENT_BUSINESS_VERSION)
                     parent_key = f"{base}:{predecessor}" if predecessor else base
                     parent = _completed_parent(db, parent_key) if mode == "controlled" else None
                     source_checkpoint = None
                     if parent:
-                        excluded = {"_business_admission", "_source_checkpoint", "report_version"}
+                        excluded = {"_business_admission", "_source_checkpoint", "report_version",
+                                    "_source_report_version", "_case_budget_ceiling_usd"}
                         previous = {k: v for k, v in json.loads(parent["profile"]).items() if k not in excluded}
                         requested = {k: v for k, v in profile.items() if k not in excluded}
                         if encoded(requested) != encoded(previous):
@@ -488,8 +566,11 @@ def advance(db,key):
                                     or not isinstance(source_result.get("report_evidence"), dict)):
                                 raise ValueError("The original experiment input checkpoint is unavailable")
                             source_checkpoint = {"job_key": parent_key, "result": source_result,
-                                                 "audit_id": parent["audit_id"]}
-                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
+                                                 "audit_id": parent["audit_id"], "source_report_version": predecessor}
+                            if reviewed_path:
+                                source_checkpoint.update(_reviewed_study_lineage(
+                                    db, base, parent, requested, version, excluded))
+                            if not reviewed_path and version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
                                 controlled = source_result["report_evidence"].get("controlled_intervention") or {}
                                 if (controlled.get("status") != "COMPLETE" or type(parent["experiment_id"]) is not int
                                         or parent["experiment_id"] != controlled.get("experiment_id")):
@@ -579,7 +660,7 @@ def advance(db,key):
                                             or encoded(pilot_profile) != encoded(requested)):
                                         raise ValueError("The earlier pilot budget cannot be bound to this exact case")
                                     source_checkpoint["pilot_budget_key"] = pilot_key
-                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
+                            if not reviewed_path and version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}:
                                 legacy_key = f"{base}:{LEGACY_BUSINESS_VERSION}"
                                 legacy = db.execute(select(job_table).where(job_table.c.id == legacy_key)).mappings().first()
                                 if legacy and version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION} and not source_checkpoint.get("pilot_budget_key"):
@@ -631,10 +712,16 @@ def advance(db,key):
                                           historical_key=f"{base}:{QUALITY_VERSION}" if parent else None)
                 update(db, key, audit_id=audit.id)
                 evidence = build_discovery_evidence(profile, audit.pages, crawl_note=audit.error_message,
-                                                   full_capture=version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION})
+                                                   full_capture=version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION})
                 from app.experiment.token_usage_profiler import OutreachProviderBudget
                 with OutreachProviderBudget(store, key) as active_budget:
-                    if source_checkpoint is not None:
+                    if reviewed_path:
+                        if not source_checkpoint or not source_checkpoint.get("reviewed_chain"):
+                            raise ResearchPipelineBlocked("A reviewed budget lineage is required")
+                        active_budget.inherit_reviewed_study_chain(source_checkpoint["reviewed_chain"])
+                        if version == EXPERIMENT_DEPTH_FINAL_VERSION and profile.get("_case_budget_ceiling_usd"):
+                            active_budget.authorize_exact_case_ceiling(profile["_case_budget_ceiling_usd"])
+                    elif source_checkpoint is not None:
                         active_budget.inherit_business_checkpoint(
                             source_checkpoint["job_key"],
                             legacy_source_key=(source_checkpoint.get("legacy_source") or {}).get("job_key"),

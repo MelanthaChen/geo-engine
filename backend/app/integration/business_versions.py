@@ -8,10 +8,11 @@ EXPERIMENT_REFINEMENT_VERSION = "business-v3-experiment-v4"
 EXPERIMENT_DEPTH_VERSION = "business-v3-experiment-v5"
 EXPERIMENT_DEPTH_RETRY_VERSION = "business-v3-experiment-v6"
 EXPERIMENT_DEPTH_LOCKED_VERSION = "business-v3-experiment-v7"
+EXPERIMENT_DEPTH_FINAL_VERSION = "business-v3-experiment-v8"
 EXPERIMENT_BUSINESS_VERSIONS = frozenset({EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION,
                                           EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION,
                                           EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
-                                          EXPERIMENT_DEPTH_LOCKED_VERSION})
+                                          EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION})
 BUSINESS_VERSIONS = frozenset({LEGACY_BUSINESS_VERSION, *EXPERIMENT_BUSINESS_VERSIONS})
 
 
@@ -25,6 +26,7 @@ def business_checkpoint_predecessor(version: str) -> str | None:
         EXPERIMENT_DEPTH_VERSION: EXPERIMENT_REFINEMENT_VERSION,
         EXPERIMENT_DEPTH_RETRY_VERSION: EXPERIMENT_DEPTH_VERSION,
         EXPERIMENT_DEPTH_LOCKED_VERSION: EXPERIMENT_DEPTH_RETRY_VERSION,
+        EXPERIMENT_DEPTH_FINAL_VERSION: EXPERIMENT_DEPTH_LOCKED_VERSION,
     }.get(version)
 
 
@@ -38,3 +40,17 @@ def is_supported_business_job(job_key: str) -> bool:
     return job_key.startswith("outreach-v2:inv-") and any(
         job_key.endswith(":" + version) for version in BUSINESS_VERSIONS
     )
+
+
+REVIEWED_STUDY_ORDER = (LEGACY_BUSINESS_VERSION, EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION,
+                        EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION,
+                        EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION)
+
+
+def allowed_reviewed_sources(version):
+    if version == EXPERIMENT_DEPTH_FINAL_VERSION:
+        return {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION}
+    if version == EXPERIMENT_DEPTH_VERSION:
+        return {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION}
+    predecessor = business_checkpoint_predecessor(version)
+    return {predecessor} if predecessor else set()

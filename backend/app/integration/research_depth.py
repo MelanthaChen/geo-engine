@@ -5,7 +5,9 @@ from __future__ import annotations
 from copy import deepcopy
 from decimal import Decimal, ROUND_UP
 
-from app.integration.business_versions import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_REFINEMENT_VERSION
+from app.integration.business_versions import (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
+                                               EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_REFINEMENT_VERSION,
+                                               EXPERIMENT_BUSINESS_VERSION)
 from app.integration.semantic_research import _exact, _fingerprint
 
 
@@ -82,7 +84,8 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
     version = (EXPERIMENT_DEPTH_LOCKED_VERSION if locked else
                EXPERIMENT_DEPTH_RETRY_VERSION if correcting else EXPERIMENT_DEPTH_VERSION)
     if (not job_key.endswith(":" + version)
-            or prior.get("report_version") != predecessor
+            or (prior.get("report_version") != predecessor and not (
+                version == EXPERIMENT_DEPTH_VERSION and prior.get("report_version") == EXPERIMENT_BUSINESS_VERSION))
             or not prior.get("record_id") or store.get_record(prior["record_id"]) != prior
             or report.get("controlled_intervention", {}).get("status") != "COMPLETE"
             or report.get("quality", {}).get("status") != "READY_FOR_ADMIN_REVIEW"):

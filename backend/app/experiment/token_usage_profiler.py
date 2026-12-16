@@ -14,6 +14,7 @@ from app.integration.business_versions import (
     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION,
     LEGACY_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION,
     EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION,
+    EXPERIMENT_DEPTH_FINAL_VERSION, REVIEWED_STUDY_ORDER, allowed_reviewed_sources,
     business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
 )
 
@@ -112,13 +113,66 @@ class OutreachProviderBudget:
         self._business_v3_authorized = False
         self._inherited_provider_summary = None
         self._business_v3_cost_cap = self.MAX_CUMULATIVE_COST_USD
+        self._case_budget_ceiling = None
+        self._final_grounded_plan = None
         self._load_ledger()
+
+    def _final_study(self) -> bool:
+        return self.job_key.endswith(":" + EXPERIMENT_DEPTH_FINAL_VERSION)
+
+    def authorize_exact_case_ceiling(self, approved_amount: str):
+        """Trusted integration metadata only; never derive this grant from enrollment data."""
+        if (not self._final_study() or not is_supported_business_job(self.job_key)
+                or not isinstance(approved_amount, str)
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", approved_amount)):
+            raise ProviderBudgetBlocked("This budget grant is not valid for the exact reviewed research job")
+        amount = self._decimal(approved_amount, "exact case ceiling")
+        if not 0 < amount <= self.MAX_CUMULATIVE_COST_USD:
+            raise ProviderBudgetBlocked("Exact case ceiling is outside the permitted range")
+        if self._business_v3_authorized or (self._case_budget_ceiling is not None and self._case_budget_ceiling != amount):
+            raise ProviderBudgetBlocked("The approved ceiling cannot be altered during a study")
+        self._case_budget_ceiling = amount
+
+    def bind_final_grounded_queries(self, queries):
+        """Only the verified frozen Exa query pair can reach the v8 web tool."""
+        if (not self._final_study() or not self._business_v3_authorized or self._inherited_provider_summary is None
+                or not isinstance(queries, list) or len(queries) != 2
+                or any(not isinstance(q, dict) or not isinstance(q.get("id"), str) or not q["id"]
+                       or not isinstance(q.get("text"), str) or not q["text"] for q in queries)
+                or len({q["id"] for q in queries}) != 2):
+            raise ProviderBudgetBlocked("Final grounded measurements require the exact verified expanded query pair")
+        bound = tuple((query["id"], query["text"]) for query in queries)
+        if self._final_grounded_plan is not None and self._final_grounded_plan != bound:
+            raise ProviderBudgetBlocked("Final grounded query binding changed")
+        self._final_grounded_plan = bound
+
+    def final_study_projection(self, *, grounded=2, samples=4):
+        """Conservative complete-scope hold, including all prior study ledgers."""
+        if (not self._final_study() or not self._business_v3_authorized or self._inherited_provider_summary is None
+                or type(grounded) is not int or not 0 <= grounded <= 2
+                or type(samples) is not int or samples not in (0, 4)):
+            raise ProviderBudgetBlocked("Final study requires an exact authorized, inherited business budget")
+        _, model, settled, _, _ = self._load_ledger()
+        unreserved_web = max(0, grounded - sum(bool(row.get("grounded_query_id")) for row in model.values()))
+        unreserved_samples = max(0, samples - sum(bool(row.get("experiment_sample")) for row in model.values()))
+        rates = MODEL_TOKEN_PRICING["gpt-6-luna"]
+        sample = ((Decimal(self.MAX_INPUT_TOKENS_PER_CALL) * Decimal(str(max(rates["input"], rates["cache_write"])))
+                   + Decimal(self.MAX_OUTPUT_TOKENS_PER_CALL) * Decimal(str(rates["output"]))) / Decimal(1_000_000))
+        hold = unreserved_web * Decimal(str(self.EXPERIMENT_REVISION_GROUNDED_RESERVATION_USD)) + unreserved_samples * sample
+        accounted = self._decimal(self.committed_and_reserved_cost, "accounted cost")
+        cap = self._business_v3_cost_cap
+        return {"accounted_usd": float(accounted), "remaining_worst_case_hold_usd": float(hold),
+                "projected_max_usd": float(accounted + hold), "configured_ceiling_usd": float(cap),
+                "within_ceiling": accounted + hold <= cap,
+                "additional_ceiling_needed_usd": float(max(Decimal(0), accounted + hold - cap)),
+                "unresolved_provider_usage": bool(set(model) - set(settled))}
 
     def authorize_business_v3(self):
         """Called only by the trusted Engine pipeline after durable admission."""
         if not is_supported_business_job(self.job_key):
             raise ProviderBudgetBlocked("Automatic visibility requires a versioned approved business job")
-        cap = self._decimal(os.environ.get("GEO_OUTREACH_BUSINESS_V3_BUDGET_USD", "2.00"), "business job cap")
+        cap = (self._case_budget_ceiling if self._case_budget_ceiling is not None else
+               self._decimal(os.environ.get("GEO_OUTREACH_BUSINESS_V3_BUDGET_USD", "2.00"), "business job cap"))
         if not 0 < cap <= self.MAX_CUMULATIVE_COST_USD:
             raise ProviderBudgetBlocked("Business job cap exceeds the maximum approved budget")
         self._business_v3_authorized = True
@@ -163,12 +217,37 @@ class OutreachProviderBudget:
 
     @property
     def model_call_limit(self) -> int:
+        if self._final_study():
+            return 6  # Two exact grounded observations; one four-answer paired test.
         if self._source_locked_study():
             return 8  # New controlled observations only, on up to two exact locked edits.
         if self._depth_study():
             return 9  # One evidence synthesis and at most two independent four-answer studies.
         return (self.MAX_EXPERIMENT_BUSINESS_MODEL_CALLS
                 if is_experiment_business_job(self.job_key) else self.MAX_MODEL_CALLS)
+
+    def inherit_reviewed_study_chain(self, source_keys):
+        """Account settled jobs in their proven persisted parent order, exactly once."""
+        base, _, version = self.job_key.rpartition(":")
+        if version not in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION} or not source_keys:
+            raise ProviderBudgetBlocked("This study does not permit a reviewed-chain handoff")
+        pairs = [key.rpartition(":") for key in source_keys]
+        names = [name for _, _, name in pairs]
+        if (any(prefix != base or name not in REVIEWED_STUDY_ORDER for prefix, _, name in pairs)
+                or version in names or len(set(names)) != len(names)
+                or sorted(names, key=REVIEWED_STUDY_ORDER.index) != names
+                or names[-1] not in allowed_reviewed_sources(version)
+                or any(earlier not in allowed_reviewed_sources(later)
+                       for earlier, later in zip(names, names[1:]))):
+            raise ProviderBudgetBlocked("The handoff is not a single ordered chain for this invitation")
+        summary = None
+        for key in source_keys:
+            source = OutreachProviderBudget(self.store, key)
+            if source.has_unsettled_provider():
+                raise ProviderBudgetBlocked("A prior study stage has unresolved provider usage")
+            source._inherited_provider_summary = summary
+            summary = source.public_spending_summary()
+        self._inherited_provider_summary = summary
 
     def inherit_business_checkpoint(self, source_key: str, *, legacy_source_key: str | None = None,
                                     pilot_source_key: str | None = None, paired_source_key: str | None = None,
@@ -359,6 +438,16 @@ class OutreachProviderBudget:
                     raise ProviderBudgetBlocked("Duplicate search settlement in provider ledger")
                 search_settlements[sequence] = record
 
+        if self._final_study():
+            grounded = [r for r in model_reservations.values() if r.get("grounded_query_id")]
+            if (search_reservations or len(grounded) > 2 or len(model_reservations) - len(grounded) > 4
+                    or any(r.get("business_stage") or bool(r.get("grounded_query_id")) == bool(r.get("experiment_sample"))
+                           for r in model_reservations.values())
+                    or len({r.get("grounded_query_id") for r in grounded}) != len(grounded)
+                    or len({r.get("grounded_sequence") for r in grounded}) != len(grounded)
+                    or any(type(r.get("grounded_sequence")) is not int or r["grounded_sequence"] not in (1, 2)
+                           for r in grounded)):
+                raise ProviderBudgetBlocked("Final study provider ledger exceeds the exact two-web/four-sample scope")
         if len(search_reservations) > self.MAX_SEARCH_REQUESTS:
             raise ProviderBudgetBlocked("Provider ledger exceeds the three-request exact-job recovery allowance")
         if set(search_settlements) - set(search_reservations):
@@ -568,7 +657,7 @@ class OutreachProviderBudget:
     def reserve_search(self, provider_name: str, *, visibility_query_id: str | None = None,
                        visibility_sequence: int | None = None):
         provider = provider_name.lower()
-        if self.job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION) or self._source_locked_study():
+        if self.job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION) or self._source_locked_study() or self._final_study():
             raise ProviderBudgetBlocked("The exact depth continuation cannot perform new searches")
         if self.job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION):
             raise ProviderBudgetBlocked("Refinement cannot replay discovery searches")
@@ -656,6 +745,16 @@ class OutreachProviderBudget:
         _, existing_reservations, existing_settlements, search_reservations, search_settlements = self._load_ledger()
         if model != "gpt-6-luna":
             raise ProviderBudgetBlocked("Outreach research is restricted to the bounded GPT-6 Luna model path")
+        if self._final_study():
+            if (not self._business_v3_authorized or self._inherited_provider_summary is None or business_stage is not None):
+                raise ProviderBudgetBlocked("Final study requires an inherited budget and forbids semantic calls")
+            if experiment_sample is None:
+                if (not self._final_grounded_plan or type(grounded_sequence) is not int or grounded_sequence not in (1, 2)
+                        or len(messages) != 2
+                        or (grounded_query_id, messages[1].get("content")) != self._final_grounded_plan[grounded_sequence - 1]):
+                    raise ProviderBudgetBlocked("Grounded request is not in the exact expanded query plan")
+            elif sum(bool(row.get("experiment_sample")) for row in existing_reservations.values()) >= 4:
+                raise ProviderBudgetBlocked("Final study permits only one four-answer paired plan")
         if self._source_locked_study() and (business_stage is not None or not experiment_sample):
             raise ProviderBudgetBlocked("The source-locked continuation permits only the exact candidate samples")
         if self._depth_study() and (

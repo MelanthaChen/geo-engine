@@ -385,9 +385,11 @@ def run_controlled_intervention(db, report, audit, *, store, job_key, budget, pr
             service.repository.mark_running(experiment)
         seen_provider_ids, actual_models = set(), set()
         for pair, arm in SCHEDULE:
+            prompts = (plan.get("paired_prompts") or {}).get(str(pair), plan["prompts"])
+            prompt = prompts[arm]
             stored = _collect_sample(
                 provider=provider, budget=budget, store=store, experiment_id=experiment.id,
-                plan_sha=plan_sha, pair=pair, arm=arm, prompt=plan["prompts"][arm],
+                plan_sha=plan_sha, pair=pair, arm=arm, prompt=prompt,
             )
             answer, response_id = stored.get("answer"), stored["provider_response_id"]
             citations = re.findall(r"\[(\d+)\]", answer) if isinstance(answer, str) else []
@@ -403,7 +405,7 @@ def run_controlled_intervention(db, report, audit, *, store, job_key, budget, pr
                       "sample_index": pair - 1, "modified_document_text": (
                           docs[0].plain_text if arm == "original" else plan["treatment"]),
                       "rewrite_plan": ({"operation": "none"} if arm == "original" else plan["rewrite_plan"]),
-                      "prompt": plan["prompts"][arm], "answer": answer, "latency_ms": None}
+                      "prompt": prompt, "answer": answer, "latency_ms": None}
             service.repository.store_query_run(experiment, query=query, seed_value=42, documents=docs,
                                                selected_document_rank=1, strategy_outputs=[output])
             evaluation = output["evaluation_record"]["metrics"]

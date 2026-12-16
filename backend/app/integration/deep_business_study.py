@@ -192,7 +192,7 @@ def _build_plans(report, discovery, candidates, expanded, *, audit, job_key):
     return plans, skipped
 
 
-def _score(answer, *, plan, arm):
+def _score(answer, *, plan, arm, pair_index=None):
     """No LLM judges itself. Exact attributable excerpts are checked independently."""
     match = re.fullmatch(r"(?s)\s*(?:```(?:json)?\s*)?(\{.*\})\s*(?:```)?\s*", answer or "")
     try:
@@ -215,9 +215,11 @@ def _score(answer, *, plan, arm):
                 "required_fact_coverage": len(hits) / len(checks) if checks else None,
                 "required_facts_recovered": hits, "emitted_fact_quotes": len(quotes), "supported_fact_quotes": len(valid)}
     entries = data.get("recommendations") if isinstance(data, dict) else None
-    docs = {idx: row["content"] for idx, row in enumerate(plan["documents"], 1)}
+    source_order = (plan.get("source_order_by_pair") or {}).get(str(pair_index)) or list(range(1, len(plan["documents"]) + 1))
+    docs = {idx: plan["documents"][source - 1]["content"] for idx, source in enumerate(source_order, 1)}
+    target_source = source_order.index(1) + 1
     if arm == "treatment":
-        docs[1] = plan["treatment"]
+        docs[target_source] = plan["treatment"]
     if not isinstance(entries, list) or len(entries) > 3:
         return None
     target, seen = None, set()
@@ -237,11 +239,12 @@ def _score(answer, *, plan, arm):
         if label == _norm(plan["target_name"]):
             target = (index, citations, quotes)
     rank, citations, quotes = target or (None, [], [])
-    valid = [q["quote"] for q in quotes if q["source"] == 1 and 1 in citations and _exact(docs[1], q["quote"])]
+    valid = [q["quote"] for q in quotes if q["source"] == target_source and target_source in citations
+             and _exact(docs[target_source], q["quote"])]
     checks = plan.get("fact_checks") or []
     hits = [row["id"] for row in checks if any(_contains(quote, row.get("criterion") or row["quote"]) for quote in valid)]
     return {"target_listed": int(rank is not None), "target_position": rank,
-            "target_reciprocal_rank": 1 / rank if rank else 0.0, "target_source_cited": int(1 in citations),
+            "target_reciprocal_rank": 1 / rank if rank else 0.0, "target_source_cited": int(target_source in citations),
             "fact_quote_support": len(valid) / len(quotes) if quotes else None,
             "required_fact_coverage": len(hits) / len(checks) if checks else None,
             "required_facts_recovered": hits, "emitted_fact_quotes": len(quotes), "supported_fact_quotes": len(valid)}
@@ -257,7 +260,7 @@ def _summarize(certificate, plan):
         # depth protocol uses a different answer schema; do not display it.
         for key in ("citation_count", "pawc", "visibility_score"):
             row.pop(key, None)
-        row["metrics"] = _score(raw["answer"], plan=plan, arm=raw["condition"])
+        row["metrics"] = _score(raw["answer"], plan=plan, arm=raw["condition"], pair_index=raw["pair_index"])
         samples.append(row)
     arms, deltas = {}, []
     for condition in ("original", "treatment"):

@@ -293,3 +293,30 @@ def test_source_locked_check_rejects_unrelated_lineage_and_keeps_every_settled_a
     assert budget.committed_and_reserved_cost == pytest.approx(1.8668)
     with pytest.raises(ValueError,match="existing authorized"):
         submit_business(db,v7,{**profile(),"report_version":"business-v3-experiment-v7"})
+
+
+def test_reviewed_final_funding_is_exact_and_other_enrolments_keep_default(db):
+    from app.experiment.token_usage_profiler import OutreachProviderBudget, ProviderBudgetBlocked
+    from app.integration.durable_outreach import DurableStore
+    root = "outreach-v2:inv-a:business-v3"
+    store = DurableStore(db)
+    versions = [root] + [root + "-experiment-v" + str(i) for i in range(1,8)]
+    for key,cost in zip(versions,[1.52,.326,.0007,.001,.0016,.0155,.0006,.000626]):
+        for event in ("reserve","settle"):
+            entry = {"record_id":f"outreach-budget:{key}:model:1:{event}","job_key":key,"sequence":1,
+                     "event":event+"_model","model":"gpt-6-luna","business_stage":"analysis"}
+            entry["worst_case_cost_usd" if event=="reserve" else "actual_cost_usd"] = cost
+            store.append("outreach_provider_budget",entry)
+    final=OutreachProviderBudget(store,root+"-experiment-v8")
+    with pytest.raises(ProviderBudgetBlocked):
+        final.inherit_reviewed_study_chain(versions[:-1]+[versions[-2]])
+    final.inherit_reviewed_study_chain(versions)
+    final.authorize_exact_case_ceiling("3.00")
+    final.authorize_business_v3()
+    assert final.committed_and_reserved_cost == pytest.approx(1.866026)
+    assert final.public_spending_summary()["configured_ceiling_usd"]==3.0
+    other=OutreachProviderBudget(store,"outreach-v2:inv-other:business-v3-experiment-v3")
+    other.authorize_business_v3()
+    assert other.public_spending_summary()["configured_ceiling_usd"]==2.0
+    with pytest.raises(ValueError,match="existing authorized"):
+        submit_business(db,root+"-experiment-v8",{**profile(),"report_version":"business-v3-experiment-v8"})
