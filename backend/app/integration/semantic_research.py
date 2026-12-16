@@ -527,7 +527,23 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
                 dict(page, excerpt=_text(page.get("excerpt"), 650)) for page in competitor_pages[:4]],
 
         }
-        analysis, analysis_reason = run_stage("analysis", payload, provider=semantic_provider,
+        # A persisted paid plan is immutable. Replay the legacy prompt exactly where applicable.
+        key = "outreach-semantic:" + _fingerprint(job_key)[:24] + ":analysis:plan"
+        saved = store.get_record(key) or {}
+        previous = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        instructions = _ANSWER_INSTRUCTIONS
+        if saved.get("prompt_sha256") != _fingerprint([instructions, previous]):
+            from app.integration.semantic_refinement import editorial_windows
+            windows = editorial_windows(pages, sample, identity, 37_900 - len(previous.encode()))
+            if windows:
+                payload["destination_sections"] = windows
+                instructions += (
+                    " Read each relevant destination_sections window in context. Select the exact target heading "
+                    "and quote, preserve policy qualifiers and audience, and connect the observed user decision "
+                    "to a precise placement. Do not use special-event terms for general consumers. Cite exact "
+                    "first-party support for every claim independently of the original placement passage."
+                )
+        analysis, analysis_reason = run_stage("analysis", payload, provider=semantic_provider, instructions=instructions,
                                               budget=budget, store=store, job_key=job_key, replay_only=replay_only)
         if analysis:
             findings, edits, quotes = validate_analysis(analysis, pages, sample, observations, competed, competitor_pages)
@@ -550,6 +566,22 @@ def run_business_research(discovery, *, budget, store, job_key, provider=None,
         "provider_budget": budget.public_spending_summary(),
         "findings": findings, "recommendations": edits,
     })
+    # Future trial continuations require the exact, independently persisted provider plans
+    # as well as the original query-to-first-party validation. Never infer them from rankings.
+    if understanding["status"] == "VALIDATED" and len(sample) == MAX_QUERIES:
+        from app.integration.evidence_recovery import _exact_plans
+        try:
+            _, planned, ground, search = _exact_plans(store, job_key, identity, report)
+        except ValueError:
+            pass  # A draft can still be useful but cannot certify a frozen continuation.
+        else:
+            intent_count = len({q["intent"].casefold() for q in sample})
+            if (planned == sample and intent_count >= 2 and store.get_record(ground + ":plan")
+                    and store.get_record(search + ":plan")):
+                report["frozen_query_validation"] = {
+                    "status": "VALIDATED", "method": "validated_first_party_and_provider_plans",
+                    "query_ids": [q["id"] for q in sample], "distinct_intents": intent_count,
+                }
     copy_issue = "Two distinct pages need fully supported, implementable edits."
     issues = [item for item in report["quality"]["issues"] if item != copy_issue or len(edits) < 2]
     if understanding["status"] != "VALIDATED":

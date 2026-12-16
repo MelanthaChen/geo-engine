@@ -552,6 +552,7 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
     from app.experiment.token_usage_profiler import active_outreach_budget
     from app.integration.business_versions import (
         BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
+        EXPERIMENT_REFINEMENT_VERSION,
         business_checkpoint_predecessor,
     )
     from app.integration.visibility_quality import measure_report_visibility
@@ -575,8 +576,20 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
                 or prior.get("source_profile_id") != imported["source_profile_id"]
                 or prior.get("property_id") != audit.property_id or prior.get("consent_evidence") != bound):
             raise ResearchPipelineBlocked("Legacy baseline does not match the exact business and consent.")
-    preserved = (_checked_paired_parent(store, source_checkpoint)
-                 if source_checkpoint is not None and report_version == EXPERIMENT_BUSINESS_VERSION else None)
+    if report_version == EXPERIMENT_REFINEMENT_VERSION and source_checkpoint is None:
+        raise ResearchPipelineBlocked("Refinement requires a completed comparison and saved analysis.")
+    paired_checkpoint = (source_checkpoint or {}).get("paired_source") or source_checkpoint
+    preserved = (_checked_paired_parent(store, paired_checkpoint)
+                 if source_checkpoint is not None and report_version in {
+                     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION} else None)
+    if report_version == EXPERIMENT_REFINEMENT_VERSION:
+        sealed = paired_checkpoint["result"]
+        if (prior["report_evidence"].get("controlled_intervention") != preserved
+                or any(sealed.get(k) != prior.get(k) for k in (
+                    "consent_evidence", "source_profile_id", "property_id", "audit_id",
+                    "question_set_reference", "baseline_reference", "controlled_intervention_reference"))):
+            raise ResearchPipelineBlocked("Saved evidence no longer matches the original paired experiment.")
+        _preserve_paired_edit(sealed, deepcopy(prior["report_evidence"]), preserved)
     input_id = "outreach-controlled-input:" + hashlib.sha256(job_key.encode()).hexdigest()[:24]
     input_binding = {"job_key": job_key, "audit_id": audit.id, "consent": bound,
                      "source_profile_version": source_version, "prior_result_id": prior.get("record_id")}
@@ -619,7 +632,7 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
         intervention = preserved if preserved is not None else run_controlled_intervention(
             adapter.db, report, audit, store=store, job_key=job_key, budget=budget,
         )
-        if (report_version == EXPERIMENT_BUSINESS_VERSION and intervention["status"] == "COMPLETE"
+        if (report_version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION} and intervention["status"] == "COMPLETE"
                 and not bind_selected_intervention(report, intervention)):
             raise ResearchPipelineBlocked("Measured intervention did not match a validated recommendation revision.")
         report["controlled_intervention"] = intervention
@@ -635,7 +648,8 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
                 "error": "A provider request is unresolved; reconcile its persisted stage before resuming."}
     updated_profile = {**imported, "source_profile_version": source_version}
     # Immutable experiment artifacts belong to the version that paid for and executed them.
-    reference_profile = {**updated_profile, "source_profile_version": prior["source_profile_version"]} if preserved else updated_profile
+    reference_profile = ({**updated_profile, "source_profile_version": paired_checkpoint["result"]["source_profile_version"]}
+                         if preserved else updated_profile)
     strategies, question_ref, baseline_ref, intervention_ref = _controlled_export_references(adapter, reference_profile, report)
     result = adapter.export_research_result(
         profile=updated_profile,

@@ -108,6 +108,25 @@ class ExaSearchProvider:
             })
         return rows[: min(top_k, self.result_count)], request_id
 
+    def identity_snapshot(self, url: str) -> dict:
+        """One already indexed public page, no live crawl, subpages or redirection."""
+        from app.integration.visibility_quality import _url
+        if not self.api_key or not url.startswith("https://") or _url(url) != url:
+            raise ValueError("Expected a single canonical public listing URL")
+        try:
+            response = requests.post(
+                "https://api.exa.ai/contents",
+                headers={"Content-Type": "application/json", "x-api-key": self.api_key},
+                json={"urls": [url], "maxAgeHours": -1, "text": {"maxCharacters": 22000}},
+                allow_redirects=False, timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("Cached listing snapshot unavailable")
+            return response.json()
+        except requests.RequestException:
+            raise ValueError("Cached listing snapshot unavailable") from None
+
     def search_placement(self, query: str, top_k: int = 10) -> tuple[list[RetrievedDocument], str | None]:
         """Measure returned web-result positions without crawling result sites."""
         rows, request_id = self._result_rows(query, top_k)

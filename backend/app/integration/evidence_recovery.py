@@ -326,8 +326,8 @@ def recover_business_evidence(discovery, *, store, job_key, source_checkpoint, b
                               semantic_provider=None, citation_fetcher=None):
     """Re-adjudicate one exact source capture; only an authorized ledger may fill frozen gaps."""
     import os
-    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION
-    if job_key.endswith(":" + EXPERIMENT_BUSINESS_VERSION):
+    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION
+    if job_key.endswith((":" + EXPERIMENT_BUSINESS_VERSION, ":" + EXPERIMENT_REFINEMENT_VERSION)):
         return _complete_frozen_report(discovery, store=store, job_key=job_key, source_checkpoint=source_checkpoint,
                                        budget=budget, enable_new_work=enable_new_work,
                                        semantic_provider=semantic_provider, citation_fetcher=citation_fetcher)
@@ -679,17 +679,19 @@ def _additional_analysis(report, pages, sample, *, provider, budget, store, job_
 
 def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, budget, enable_new_work,
                             semantic_provider, citation_fetcher):
-    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION
+    from app.integration.business_versions import EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION
 
+    refinement = job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION)
+    parent_version = EXPERIMENT_BUSINESS_VERSION if refinement else V2_RELEASE_VERSION
     parent = source_checkpoint.get("result") or {}
     report = deepcopy(parent.get("report_evidence") or {})
     identity, pages = discovery.get("identity") or {}, _scope_pages(discovery)
     consent = parent.get("consent_evidence") or {}
-    source_key = job_key.removesuffix(":" + EXPERIMENT_BUSINESS_VERSION) + ":" + V2_RELEASE_VERSION
+    source_key = job_key.rpartition(":")[0] + ":" + parent_version
     cert = report.get("controlled_intervention") or {}
     signature = lambda ps: {p["id"]: (_url(p["url"]), p["content_sha256"]) for p in ps}
-    if (source_key != source_checkpoint.get("job_key") or parent.get("report_version") != V2_RELEASE_VERSION
-            or source_key != "outreach-v2:" + str(consent.get("invitation_id")) + ":" + V2_RELEASE_VERSION
+    if (source_key != source_checkpoint.get("job_key") or parent.get("report_version") != parent_version
+            or source_key != "outreach-v2:" + str(consent.get("invitation_id")) + ":" + parent_version
             or parent.get("audit_id") != source_checkpoint.get("audit_id") or not parent.get("audit_id")
             or not parent.get("record_id") or _record(store, parent["record_id"]) != parent
             or identity != report.get("identity") or identity.get("status") != "VERIFIED"
@@ -710,7 +712,8 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
     observations = report["visibility"]["observations"]
     search_rows = {r["query_id"]: r for r in observations
                    if r.get("platform_id") == "exa" and r.get("status") == "MEASURED"}
-    source_keys = [source_key, source_checkpoint.get("pilot_budget_key"),
+    source_keys = [source_key, (source_checkpoint.get("paired_source") or {}).get("job_key"),
+                   source_checkpoint.get("pilot_budget_key"),
                    (source_checkpoint.get("legacy_source") or {}).get("job_key")]
     for index, row in enumerate(observations):
         if (row.get("platform_id") != PLATFORM_ID or row.get("status") != "MEASURED"
@@ -720,7 +723,8 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
         if not raw or any(row.get(k) != raw.get(k) for k in (
                 "source_id", "query_id", "answer_excerpt", "citation_evidence", "measured_at", "provider_response_id")):
             raise ValueError("Unresolved observation does not match the exact saved response")
-        observation = adjudicate_archived_observation(
+        # A scoped-fetch denial is durable: never fetch the blocked citation again.
+        observation = row if refinement else adjudicate_archived_observation(
             raw, identity, store=store, job_key=job_key, citation_fetcher=citation_fetcher)
         if observation.get("target_resolution") == "UNRESOLVED":
             exa = search_rows.get(row["query_id"])
@@ -728,6 +732,11 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
                 from app.integration.grounded_visibility import adjudicate_with_archived_exa
                 observation = adjudicate_with_archived_exa(observation, exa, identity, store=store,
                                                             job_key=job_key)
+                if refinement and enable_new_work and observation.get("target_resolution") == "UNRESOLVED":
+                    from app.integration.entity_completion import complete_entity
+                    budget.authorize_business_v3()
+                    observation = complete_entity(observation, exa, identity, pages, store=store,
+                                                  job_key=job_key, budget=budget)
         observations[index] = observation
         observations[index]["reused_historical_observation"] = True
     rebuilt = create_report_evidence({**discovery, "queries": queries}, observations, include_legacy_edits=False)
@@ -744,8 +753,13 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
         if semantic_provider is None:
             from app.providers import ProviderManager
             semantic_provider = ProviderManager.get_provider("chatgpt")
-        reason = _additional_analysis(report, pages, sample, provider=semantic_provider, budget=budget,
-                                      store=store, job_key=job_key)
+        if refinement:
+            from app.integration.semantic_refinement import refine_proposal
+            reason = refine_proposal(report, pages, sample, provider=semantic_provider, budget=budget,
+                                     store=store, job_key=job_key)
+        else:
+            reason = _additional_analysis(report, pages, sample, provider=semantic_provider, budget=budget,
+                                          store=store, job_key=job_key)
     enough = distinct_pages() >= 2
     if enough and not reason:
         report["semantic_analysis"].update(status="VALIDATED", reason=None, provenance="FROZEN_TRIAL_COMPLETION")
@@ -754,7 +768,15 @@ def _complete_frozen_report(discovery, *, store, job_key, source_checkpoint, bud
     if all(q["id"] in resolved for q in sample):
         issues = [issue for issue in issues if issue != "Three resolved, distinct grounded discovery observations are required."]
     if enough:
-        issues = [issue for issue in issues if issue != "Two distinct pages need fully supported, implementable edits."]
+        issues = [issue for issue in issues if issue not in {
+            "Two distinct pages need fully supported, implementable edits.",
+            "No additional proposal passed the original semantic and source validation checks."}]
+    if any(page.get("status") == "VERIFIED" and page.get("provider_evidence_ids")
+           and page.get("query_id") in (finding.get("related_query_ids") or [])
+           and page["id"] in (finding.get("competitor_evidence_ids") or [])
+           for page in report.get("competitor_evidence") or [] for finding in report.get("findings") or []):
+        issues = [issue for issue in issues
+                  if issue != "Substantive GEO findings must use an independently verified competitor page."]
     if budget:
         report["research_progress"]["unsettled_provider"] = budget.has_unsettled_provider()
         report["provider_budget"] = budget.public_spending_summary()

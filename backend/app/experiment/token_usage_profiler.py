@@ -12,7 +12,7 @@ from pathlib import Path
 
 from app.integration.business_versions import (
     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION,
-    LEGACY_BUSINESS_VERSION,
+    LEGACY_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION,
     business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
 )
 
@@ -91,6 +91,7 @@ class OutreachProviderBudget:
     # Exa Auto Search is $7/1k requests; a request may return up to ten results
     # without additional-result charges.
     SEARCH_COST_USD = {"exa": 0.007}
+    IDENTITY_CONTENTS_CAP_USD = 0.01
     MAX_SEARCH_REQUESTS = 3  # Original retrieval plus two explicitly authorized recoveries.
 
     def __init__(self, durable_store, job_key: str):
@@ -128,11 +129,24 @@ class OutreachProviderBudget:
                 if is_experiment_business_job(self.job_key) else self.MAX_MODEL_CALLS)
 
     def inherit_business_checkpoint(self, source_key: str, *, legacy_source_key: str | None = None,
-                                    pilot_source_key: str | None = None):
+                                    pilot_source_key: str | None = None, paired_source_key: str | None = None):
         """Carry each proven earlier ledger into the original cumulative ceiling."""
         base, _, version = self.job_key.rpartition(":")
         prior_version = business_checkpoint_predecessor(version)
-        if (not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
+        if version == EXPERIMENT_REFINEMENT_VERSION:
+            if (not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
+                    or (paired_source_key is not None and paired_source_key != f"{base}:{EXPERIMENT_REPAIR_VERSION}")
+                    or (not paired_source_key and (pilot_source_key or legacy_source_key))):
+                raise ProviderBudgetBlocked("Refinement cannot adopt a different experiment ledger")
+            source = OutreachProviderBudget(self.store, source_key)
+            if paired_source_key:
+                source.inherit_business_checkpoint(paired_source_key, legacy_source_key=legacy_source_key,
+                                                   pilot_source_key=pilot_source_key)
+            if source.has_unsettled_provider():
+                raise ProviderBudgetBlocked("The earlier version has unresolved provider usage")
+            self._inherited_provider_summary = source.public_spending_summary()
+            return
+        if (paired_source_key is not None or not is_experiment_business_job(self.job_key) or source_key != f"{base}:{prior_version}"
                 or (legacy_source_key is not None and (version not in {EXPERIMENT_REPAIR_VERSION, EXPERIMENT_BUSINESS_VERSION}
                     or legacy_source_key != f"{base}:{LEGACY_BUSINESS_VERSION}"))
                 or (pilot_source_key is not None and (version != EXPERIMENT_BUSINESS_VERSION
@@ -349,11 +363,15 @@ class OutreachProviderBudget:
         """Counts and locally estimated usage; never claims a provider invoice."""
         _, model, model_done, search, search_done = self._load_ledger()
         rates = MODEL_TOKEN_PRICING["gpt-6-luna"]
-        by_surface = {
-            "exa_search": {"requests_reserved": len(search), "responses_settled": len(search_done),
-                           "estimated_usd_by_known_usage": round(sum(float(s["actual_cost_usd"])
-                                                                    for s in search_done.values()), 6)},
-        }
+        by_surface = {}
+        for surface, contents in (("exa_search", False), ("exa_contents", True)):
+            keys = {key for key, row in search.items() if bool(row.get("identity_url_sha256")) == contents}
+            if contents and not keys:
+                continue
+            settled = [s for key, s in search_done.items() if key in keys]
+            by_surface[surface] = {"requests_reserved": len(keys), "responses_settled": len(settled),
+                                   "estimated_usd_by_known_usage": round(sum(float(s["actual_cost_usd"])
+                                                                            for s in settled), 6)}
         for surface, kind in (("openai_semantic", "business_stage"),
                               ("openai_web_recommendations", "grounded_query_id"),
                               ("openai_controlled_experiment", "experiment_sample")):
@@ -372,6 +390,7 @@ class OutreachProviderBudget:
         inherited = self._inherited_provider_summary
         if inherited:
             for surface, fields in inherited["surfaces"].items():
+                by_surface.setdefault(surface, {})
                 for field, count in fields.items():
                     by_surface[surface][field] = round(by_surface[surface].get(field, 0) + count, 6)
         return {"currency": "USD", "surfaces": by_surface,
@@ -417,9 +436,54 @@ class OutreachProviderBudget:
             raise ProviderBudgetBlocked("Visibility checkpoint and search reservation do not match")
         return sequence not in settlements
 
+    def reserve_identity_contents(self, listing_url: str, observation_id: str) -> int:
+        """Allow one exact listing fetch, distinct from a new search or recommendation."""
+        from urllib.parse import urlsplit
+        parsed = urlsplit(listing_url)
+        if (not self._business_v3_authorized or self._inherited_provider_summary is None
+                or not self.job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION)
+                or parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or not isinstance(observation_id, str) or not observation_id
+                or self.has_unsettled_provider() or self.search_reservations):
+            raise ProviderBudgetBlocked("Listing evidence requires an unused, inherited, settled refinement budget")
+        self._ensure_capacity(self.IDENTITY_CONTENTS_CAP_USD)
+        event = {"record_id": f"outreach-budget:{self.job_key}:search:1:reserve", "event": "reserve_search",
+                 "job_key": self.job_key, "provider": "exa", "max_results": 1, "sequence": 1,
+                 "worst_case_cost_usd": self.IDENTITY_CONTENTS_CAP_USD,
+                 "identity_url_sha256": hashlib.sha256(listing_url.encode()).hexdigest(),
+                 "identity_observation_id": observation_id}
+        self.store.append("outreach_provider_budget", event)
+        if self._load_ledger()[3].get(1) != event:
+            raise ProviderBudgetBlocked("Listing evidence reservation could not be persisted")
+        return 1
+
+    def identity_contents_pending(self, sequence: int, listing_url: str, observation_id: str) -> bool:
+        _, _, _, reserved, settled = self._load_ledger()
+        event = reserved.get(sequence) or {}
+        if (event.get("identity_url_sha256") != hashlib.sha256(listing_url.encode()).hexdigest()
+                or event.get("identity_observation_id") != observation_id):
+            raise ProviderBudgetBlocked("Listing response does not match the reserved source")
+        return sequence not in settled
+
+    def settle_identity_contents(self, sequence: int, returned_documents: int, cost_usd=None):
+        _, _, _, reserved, settled = self._load_ledger()
+        event = reserved.get(sequence) or {}
+        cost = self._decimal(self.IDENTITY_CONTENTS_CAP_USD if cost_usd is None else cost_usd, "listing usage")
+        if (not event.get("identity_url_sha256") or sequence in settled or type(returned_documents) is not int
+                or returned_documents not in (0, 1) or cost > self._decimal(event["worst_case_cost_usd"], "listing reserve")):
+            raise ProviderBudgetBlocked("Listing response exceeded or did not match its bound")
+        self.store.append("outreach_provider_budget", {
+            "record_id": f"outreach-budget:{self.job_key}:search:{sequence}:settle", "event": "settle_search",
+            "job_key": self.job_key, "provider": "exa", "sequence": sequence, "returned_documents": returned_documents,
+            "actual_cost_usd": float(cost), "identity_url_sha256": event["identity_url_sha256"],
+            "cost_basis": "conservative_listing_cap" if cost_usd is None else "reported_listing_usage"})
+        self._load_ledger()
+
     def reserve_search(self, provider_name: str, *, visibility_query_id: str | None = None,
                        visibility_sequence: int | None = None):
         provider = provider_name.lower()
+        if self.job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION):
+            raise ProviderBudgetBlocked("Refinement cannot replay discovery searches")
         if provider != "exa":
             raise ProviderBudgetBlocked("This durable job is restricted to Exa search requests")
         records, _, _, reservations, settlements = self._load_ledger()
@@ -482,6 +546,8 @@ class OutreachProviderBudget:
             raise ProviderBudgetBlocked("Search usage cannot be settled against this job's reservation")
         sequence = pending[0]
         reservation = reservations[pending[0]]
+        if reservation.get("identity_url_sha256"):
+            raise ProviderBudgetBlocked("Only the bound contents handler may settle listing evidence")
         if int(returned_documents) < 0 or int(returned_documents) > int(reservation.get("max_results") or 5):
             raise ProviderBudgetBlocked("Search response exceeded its reserved result limit")
         self.store.append("outreach_provider_budget", {
@@ -498,6 +564,10 @@ class OutreachProviderBudget:
         _, existing_reservations, existing_settlements, search_reservations, search_settlements = self._load_ledger()
         if model != "gpt-6-luna":
             raise ProviderBudgetBlocked("Outreach research is restricted to the bounded GPT-6 Luna model path")
+        refinement = self.job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION)
+        if refinement and (not self._inherited_provider_summary or grounded_query_id or experiment_sample
+                or business_stage not in {"analysis", "analysis_correction"}):
+            raise ProviderBudgetBlocked("Refinement permits only the missing analysis, not new discovery or paired samples")
         if (is_experiment_business_job(self.job_key)
                 and (not self._business_v3_authorized
                      or not any((grounded_query_id, business_stage, experiment_sample)))):
@@ -530,7 +600,9 @@ class OutreachProviderBudget:
         elif business_stage is not None:
             stages = {row.get("business_stage") for row in existing_reservations.values()}
             if (not self._business_v3_authorized or grounded_query_id is not None
-                    or business_stage not in {"understanding", "analysis"} or business_stage in stages
+                    or (business_stage not in {"understanding", "analysis"}
+                        and not (refinement and business_stage == "analysis_correction" and "analysis" in stages))
+                    or business_stage in stages
                     or (business_stage == "understanding" and existing_reservations)
                     or (business_stage == "analysis" and "understanding" not in stages
                         and self._inherited_provider_summary is None)):

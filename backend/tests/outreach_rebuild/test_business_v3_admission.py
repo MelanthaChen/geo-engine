@@ -138,3 +138,71 @@ def test_same_invitation_revision_does_not_consume_another_admission(db):
     assert submit_versioned(db, follow, binding)["status"] == "QUEUED"
     with pytest.raises(ValueError, match="daily"):
         submit_business(db, "outreach-v2:inv-new:business-v3", profile("inv-new"))
+
+
+def test_refinement_cannot_start_a_new_participant(db):
+    with pytest.raises(ValueError, match="existing authorized incomplete"):
+        submit_business(db, "outreach-v2:inv-a:business-v3-experiment-v4",
+                        {**profile(), "report_version": "business-v3-experiment-v4"})
+
+
+def test_refinement_inherits_once_and_only_reserves_missing_stages(db, monkeypatch):
+    from types import SimpleNamespace
+    from app.experiment.token_usage_profiler import OutreachProviderBudget, ProviderBudgetBlocked
+    from app.integration.durable_outreach import DurableStore
+    store = DurableStore(db)
+    root = "outreach-v2:inv-a:business-v3"
+    v1, v2, v3, v4 = [root + "-experiment-v" + str(n) for n in range(1, 5)]
+    for key, cost in zip([root, v1, v2, v3], [1.52, .326, .0007, .001]):
+        for event in ("reserve", "settle"):
+            row={"record_id": f"outreach-budget:{key}:model:1:{event}", "job_key": key, "sequence": 1,
+                 "model": "gpt-6-luna", "event":event + "_model", "business_stage":"analysis"}
+            row["worst_case_cost_usd" if event == "reserve" else "actual_cost_usd"] = cost
+            store.append("outreach_provider_budget", row)
+    def load():
+        budget=OutreachProviderBudget(store, v4)
+        budget.inherit_business_checkpoint(v3, paired_source_key=v2, pilot_source_key=v1, legacy_source_key=root)
+        budget.authorize_business_v3()
+        return budget
+    model="gpt-6-luna"
+    source=("https://directory.example/inn/123", "outreach-grounded:synthetic:2")
+    monkeypatch.setenv("GEO_OUTREACH_BUSINESS_V3_BUDGET_USD", "1.85")
+    with pytest.raises(ProviderBudgetBlocked, match="exceeded"):
+        load().reserve_identity_contents(*source)
+    monkeypatch.setenv("GEO_OUTREACH_BUSINESS_V3_BUDGET_USD", "2.00")
+    b=load()
+    assert b.committed_and_reserved_cost==pytest.approx(1.8477)
+    with pytest.raises(ProviderBudgetBlocked):
+        b.inherit_business_checkpoint(v3, paired_source_key="unrelated")
+    with pytest.raises(ProviderBudgetBlocked):
+        b.reserve_model(model, [], 2800, business_stage="analysis_correction")
+    with pytest.raises(ProviderBudgetBlocked):
+        b.reserve_model(model, [], 1024, experiment_sample="a"*64)
+    with pytest.raises(ProviderBudgetBlocked):
+        b.reserve_search("exa",visibility_query_id="q",visibility_sequence=1)
+    i=b.reserve_identity_contents(*source)
+    assert load().identity_contents_pending(i, *source)
+    assert load().has_unsettled_provider()
+    with pytest.raises(ProviderBudgetBlocked):
+        load().reserve_identity_contents(*source)
+    with pytest.raises(ProviderBudgetBlocked):
+        load().identity_contents_pending(i, source[0], "different")
+    with pytest.raises(ProviderBudgetBlocked):
+        load().settle_identity_contents(i, 1, 0.25)
+    with pytest.raises(ProviderBudgetBlocked):
+        load().reserve_model(model, [], 2800, business_stage="analysis")
+    load().settle_identity_contents(i, 1, .001)
+    assert not load().identity_contents_pending(i, *source)
+    with pytest.raises(ProviderBudgetBlocked):
+        load().reserve_identity_contents(*source)
+    for stage in ("analysis","analysis_correction"):
+        seq = load().reserve_model(model, [], 2800, business_stage=stage)
+        load().settle_model(seq, model, SimpleNamespace(prompt_tokens=3000,completion_tokens=1000))
+        with pytest.raises(ProviderBudgetBlocked):
+            load().reserve_model(model, [], 2800, business_stage=stage)
+    summary=load().public_spending_summary()
+    assert summary["reserved_or_accounted_usd"] < 1.8726
+    assert not summary["unresolved_provider_usage"]
+    assert summary["surfaces"]["exa_contents"]["responses_settled"]==1
+    assert summary["surfaces"]["exa_search"]["responses_settled"]==0
+    assert summary["surfaces"]["openai_semantic"]["responses_settled"]==6

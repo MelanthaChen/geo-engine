@@ -7,7 +7,7 @@ from sqlalchemy import MetaData,Table,Column,String,Text,Integer,or_,select,text
 
 from app.integration.business_versions import (
     BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
-    EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION, LEGACY_BUSINESS_VERSION,
+    EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, LEGACY_BUSINESS_VERSION,
     business_checkpoint_predecessor,
 )
 from app.integration.discovery_evidence import build_discovery_evidence
@@ -300,6 +300,8 @@ def _admit_v3(db, key, profile, *, mode):
                 raise ValueError("This versioned key was already bound to a different profile or admission mode")
             return public(current)
         if mode == "routine":
+            if profile.get("report_version") == EXPERIMENT_REFINEMENT_VERSION:
+                raise ValueError("Evidence refinement requires an existing authorized incomplete experiment")
             other_versions = {base, f"{base}:{QUALITY_VERSION}",
                               *(f"{base}:{item}" for item in BUSINESS_VERSIONS)} - {key}
             if db.scalar(select(job_table.c.id).where(job_table.c.id.in_(other_versions)).limit(1)):
@@ -486,12 +488,33 @@ def advance(db,key):
                                 raise ValueError("The original experiment input checkpoint is unavailable")
                             source_checkpoint = {"job_key": parent_key, "result": source_result,
                                                  "audit_id": parent["audit_id"]}
-                            if version == EXPERIMENT_BUSINESS_VERSION:
+                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION}:
                                 controlled = source_result["report_evidence"].get("controlled_intervention") or {}
                                 if (controlled.get("status") != "COMPLETE" or type(parent["experiment_id"]) is not int
                                         or parent["experiment_id"] != controlled.get("experiment_id")):
                                     raise ValueError("The paid paired samples are not a completed exact experiment checkpoint")
                                 source_checkpoint["experiment_id"] = parent["experiment_id"]
+                                if version == EXPERIMENT_REFINEMENT_VERSION:
+                                    # A v3 admission may own its experiment, or it may have inherited
+                                    # v2's exact plan. Never bind that plan to a new key or re-run it.
+                                    paired_key = f"{base}:{EXPERIMENT_REPAIR_VERSION}"
+                                    paired = db.execute(select(job_table).where(job_table.c.id == paired_key)).mappings().first()
+                                    if paired:
+                                        sealed = json.loads(paired["result"] or "{}")
+                                        bound = {k: v for k, v in json.loads(paired["profile"]).items() if k not in excluded}
+                                        if (paired["status"] != "COMPLETED" or paired["audit_id"] != parent["audit_id"]
+                                                or paired["property_id"] != parent["property_id"]
+                                                or paired["experiment_id"] != parent["experiment_id"]
+                                                or encoded(bound) != encoded(requested)
+                                                or sealed.get("report_version") != EXPERIMENT_REPAIR_VERSION
+                                                or (sealed.get("report_evidence") or {}).get("controlled_intervention") != controlled
+                                                or source_result.get("prior_business_result_version") != sealed.get("source_profile_version")):
+                                            raise ValueError("The original experiment does not match the follow-up")
+                                        source_checkpoint["paired_source"] = {
+                                            "job_key": paired_key, "result": sealed, "audit_id": paired["audit_id"],
+                                            "experiment_id": paired["experiment_id"]}
+                                    elif source_result.get("prior_business_result_version"):
+                                        raise ValueError("The original paired experiment is missing")
                                 pilot_key = f"{base}:{EXPERIMENT_PILOT_VERSION}"
                                 pilot = db.execute(select(job_table).where(job_table.c.id == pilot_key)).mappings().first()
                                 if pilot:
@@ -501,10 +524,10 @@ def advance(db,key):
                                             or encoded(pilot_profile) != encoded(requested)):
                                         raise ValueError("The earlier pilot budget cannot be bound to this exact case")
                                     source_checkpoint["pilot_budget_key"] = pilot_key
-                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION}:
+                            if version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION}:
                                 legacy_key = f"{base}:{LEGACY_BUSINESS_VERSION}"
                                 legacy = db.execute(select(job_table).where(job_table.c.id == legacy_key)).mappings().first()
-                                if legacy and version == EXPERIMENT_BUSINESS_VERSION and not source_checkpoint.get("pilot_budget_key"):
+                                if legacy and version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION} and not source_checkpoint.get("pilot_budget_key"):
                                     raise ValueError("The intermediate experimental budget could not be recovered")
                                 if legacy:
                                     earlier = {k: v for k, v in json.loads(legacy["profile"]).items() if k not in excluded}
@@ -560,6 +583,7 @@ def advance(db,key):
                             source_checkpoint["job_key"],
                             legacy_source_key=(source_checkpoint.get("legacy_source") or {}).get("job_key"),
                             pilot_source_key=source_checkpoint.get("pilot_budget_key"),
+                            paired_source_key=(source_checkpoint.get("paired_source") or {}).get("job_key"),
                         )
                     outcome = run_owner_research_pipeline(
                         db, profile={**profile, "property_id": property_id}, store_root=".unused",

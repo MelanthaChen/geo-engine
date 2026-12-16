@@ -231,6 +231,24 @@ def test_followup_exports_same_paid_experiment_without_replaying(monkeypatch):
             assert result["controlled_intervention_reference"] == intervention
             assert result["source_profile_version"] == "v3"
             assert store[baseline["record_id"]]["source_profile_version"] == "v2"
+        from app.integration.business_versions import EXPERIMENT_REFINEMENT_VERSION
+        final_checkpoint = {"job_key": key.removesuffix("v2") + "v3", "result": result,
+                            "paired_source": checkpoint, "experiment_id": cert["experiment_id"], "audit_id": audit.id}
+        for _ in range(2):
+            final = _business_research_result(
+                adapter, profile, request, "v4", audit, key.removesuffix("v2") + "v4", store, {},
+                report_version=EXPERIMENT_REFINEMENT_VERSION, source_checkpoint=final_checkpoint,
+            )["result"]
+            assert final["report_evidence"]["controlled_intervention"] == cert
+            assert final["baseline_reference"] == baseline
+            assert final["controlled_intervention_reference"] == intervention
+            assert final["prior_business_result_version"] == "v3"
+        invalid = deepcopy(final_checkpoint)
+        invalid["result"]["report_evidence"]["controlled_intervention"]["samples"][0]["answer"] = "tampered"
+        with pytest.raises(ResearchPipelineBlocked, match="original paired experiment"):
+            _business_research_result(
+                adapter, profile, request, "v4", audit, key.removesuffix("v2") + "v4", store, {},
+                report_version=EXPERIMENT_REFINEMENT_VERSION, source_checkpoint=invalid)
         changed = deepcopy(report)
         changed["recommendations"][0]["placement"] = "Replace a different paragraph"
         with pytest.raises(ResearchPipelineBlocked):
