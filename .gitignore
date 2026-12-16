@@ -52,3 +52,41 @@ geo_optimizations_cache*.json
 
 # Docker
 *.pid
+
+# Commit only reviewed, placeholder-only environment templates.
+!frontend/.env.example
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+*.p12
+*.pfx
+*.dump
+*.sql.gz
+*.pgpass
+.integration-data/
+.unused/
+
+# Local browser profiles, previews and desktop capture.
+tmp_reddit_migration/
+tmp_reddit_profile/
+reddit_*.png
+publishing_previews/
+published_pages/
+playwright-report/
+test-results/
+*.har
+/.playwright-mcp/
+
+# CLI / experiment output. Existing API-served replication files remain tracked.
+/node_modules
+/tmp/
+/outputs/
+/replication_artifacts/*
+!/replication_artifacts/11/
+/backend/replication_artifacts/
+/verification_artifacts/*
+!/verification_artifacts/research_cost_profile/
+/verification_artifacts/research_cost_profile/*
+!/verification_artifacts/research_cost_profile/cost_profile.json
+/frontend/package-lock [0-9]*.json
