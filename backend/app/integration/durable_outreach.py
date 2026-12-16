@@ -8,7 +8,7 @@ from sqlalchemy import MetaData,Table,Column,String,Text,Integer,or_,select,text
 from app.integration.business_versions import (
     BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
     EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
-    EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, LEGACY_BUSINESS_VERSION,
+    EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, LEGACY_BUSINESS_VERSION,
     REVIEWED_STUDY_ORDER, allowed_reviewed_sources, business_checkpoint_predecessor,
 )
 from app.integration.discovery_evidence import build_discovery_evidence
@@ -301,7 +301,7 @@ def _admit_v3(db, key, profile, *, mode):
                 raise ValueError("This versioned key was already bound to a different profile or admission mode")
             return public(current)
         if mode == "routine":
-            if profile.get("report_version") in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION}:
+            if profile.get("report_version") in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION}:
                 raise ValueError("Evidence refinement requires an existing authorized incomplete experiment")
             other_versions = {base, f"{base}:{QUALITY_VERSION}",
                               *(f"{base}:{item}" for item in BUSINESS_VERSIONS)} - {key}
@@ -390,6 +390,16 @@ def submit_versioned(db, key, binding):
         }}
         if "source_report_version" in binding:
             profile["_source_report_version"] = predecessor
+        if version == EXPERIMENT_GROUNDED_RETRY_VERSION:
+            from app.integration.research_final import validate_grounded_retry_source
+
+            validate_grounded_retry_source(json.loads(parent["result"] or "{}"))
+            inherited = prior.get("_case_budget_ceiling_usd")
+            if inherited is not None and (not isinstance(inherited, str)
+                    or not re.fullmatch(r"[0-5]\.[0-9]{2}", inherited)
+                    or not 0 < float(inherited) <= 5):
+                raise ValueError("The preceding study contains an invalid case ceiling")
+            ceiling = inherited
         if ceiling is not None:
             profile["_case_budget_ceiling_usd"] = ceiling
         return _admit_v3(db, key, {**profile, "report_version": version}, mode="controlled")
@@ -547,7 +557,7 @@ def advance(db,key):
                     predecessor = profile.get("_source_report_version") or business_checkpoint_predecessor(version)
                     if profile.get("_source_report_version") and predecessor not in allowed_reviewed_sources(version):
                         raise ValueError("The saved study predecessor does not match the requested version")
-                    reviewed_path = version == EXPERIMENT_DEPTH_FINAL_VERSION or (
+                    reviewed_path = version in {EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION} or (
                         version == EXPERIMENT_DEPTH_VERSION and predecessor == EXPERIMENT_BUSINESS_VERSION)
                     parent_key = f"{base}:{predecessor}" if predecessor else base
                     parent = _completed_parent(db, parent_key) if mode == "controlled" else None
@@ -712,14 +722,14 @@ def advance(db,key):
                                           historical_key=f"{base}:{QUALITY_VERSION}" if parent else None)
                 update(db, key, audit_id=audit.id)
                 evidence = build_discovery_evidence(profile, audit.pages, crawl_note=audit.error_message,
-                                                   full_capture=version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION})
+                                                   full_capture=version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION})
                 from app.experiment.token_usage_profiler import OutreachProviderBudget
                 with OutreachProviderBudget(store, key) as active_budget:
                     if reviewed_path:
                         if not source_checkpoint or not source_checkpoint.get("reviewed_chain"):
                             raise ResearchPipelineBlocked("A reviewed budget lineage is required")
                         active_budget.inherit_reviewed_study_chain(source_checkpoint["reviewed_chain"])
-                        if version == EXPERIMENT_DEPTH_FINAL_VERSION and profile.get("_case_budget_ceiling_usd"):
+                        if version in {EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION} and profile.get("_case_budget_ceiling_usd"):
                             active_budget.authorize_exact_case_ceiling(profile["_case_budget_ceiling_usd"])
                     elif source_checkpoint is not None:
                         active_budget.inherit_business_checkpoint(

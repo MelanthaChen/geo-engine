@@ -14,7 +14,7 @@ from app.integration.business_versions import (
     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_PILOT_VERSION, EXPERIMENT_REPAIR_VERSION,
     LEGACY_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION,
     EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_DEPTH_LOCKED_VERSION,
-    EXPERIMENT_DEPTH_FINAL_VERSION, REVIEWED_STUDY_ORDER, allowed_reviewed_sources,
+    EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, REVIEWED_STUDY_ORDER, allowed_reviewed_sources,
     business_checkpoint_predecessor, is_experiment_business_job, is_supported_business_job,
 )
 
@@ -87,6 +87,9 @@ class OutreachProviderBudget:
     # Envelopes used for this version: 1,050,000 * $0.125 / 1M +
     # up to two $0.01 web actions + 1024 * $0.50 / 1M < $0.16.
     EXPERIMENT_REVISION_GROUNDED_RESERVATION_USD = 0.16
+    # One reviewed retry may use up to 1536 output tokens; maximum input,
+    # cache write pricing, and two web actions still total less than $0.16.
+    GROUNDED_RETRY_MAX_OUTPUT_TOKENS = 1536
     MAX_INPUT_BYTES_PER_CALL = 48000
     MAX_INPUT_TOKENS_PER_CALL = MAX_INPUT_BYTES_PER_CALL
     MAX_OUTPUT_TOKENS_PER_CALL = 1024
@@ -115,14 +118,30 @@ class OutreachProviderBudget:
         self._business_v3_cost_cap = self.MAX_CUMULATIVE_COST_USD
         self._case_budget_ceiling = None
         self._final_grounded_plan = None
+        self._grounded_retry_plan = None
         self._load_ledger()
 
     def _final_study(self) -> bool:
         return self.job_key.endswith(":" + EXPERIMENT_DEPTH_FINAL_VERSION)
 
+    def _grounded_retry(self) -> bool:
+        return self.job_key.endswith(":" + EXPERIMENT_GROUNDED_RETRY_VERSION)
+
+    def bind_grounded_retry(self, query, instructions: str, failed_source_id: str):
+        """Trusted retry orchestrator only: pin the exact failed query and prompt."""
+        if (not self._grounded_retry() or not self._business_v3_authorized or self._inherited_provider_summary is None
+                or not isinstance(query, dict)
+                or any(not isinstance(value, str) or not value
+                       for value in (query.get("id"), query.get("text"), instructions, failed_source_id))):
+            raise ProviderBudgetBlocked("Grounded retry requires a reviewed failed query and inherited budget")
+        bound = (query["id"], query["text"], instructions, failed_source_id)
+        if self._grounded_retry_plan is not None and self._grounded_retry_plan != bound:
+            raise ProviderBudgetBlocked("Reviewed failed-query binding changed")
+        self._grounded_retry_plan = bound
+
     def authorize_exact_case_ceiling(self, approved_amount: str):
         """Trusted integration metadata only; never derive this grant from enrollment data."""
-        if (not self._final_study() or not is_supported_business_job(self.job_key)
+        if (not (self._final_study() or self._grounded_retry()) or not is_supported_business_job(self.job_key)
                 or not isinstance(approved_amount, str)
                 or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", approved_amount)):
             raise ProviderBudgetBlocked("This budget grant is not valid for the exact reviewed research job")
@@ -217,6 +236,8 @@ class OutreachProviderBudget:
 
     @property
     def model_call_limit(self) -> int:
+        if self._grounded_retry():
+            return 1  # One retry for the exact failed and settled query only.
         if self._final_study():
             return 6  # Two exact grounded observations; one four-answer paired test.
         if self._source_locked_study():
@@ -229,7 +250,7 @@ class OutreachProviderBudget:
     def inherit_reviewed_study_chain(self, source_keys):
         """Account settled jobs in their proven persisted parent order, exactly once."""
         base, _, version = self.job_key.rpartition(":")
-        if version not in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION} or not source_keys:
+        if version not in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION} or not source_keys:
             raise ProviderBudgetBlocked("This study does not permit a reviewed-chain handoff")
         pairs = [key.rpartition(":") for key in source_keys]
         names = [name for _, _, name in pairs]
@@ -448,6 +469,12 @@ class OutreachProviderBudget:
                     or any(type(r.get("grounded_sequence")) is not int or r["grounded_sequence"] not in (1, 2)
                            for r in grounded)):
                 raise ProviderBudgetBlocked("Final study provider ledger exceeds the exact two-web/four-sample scope")
+        if self._grounded_retry() and (
+                search_reservations or len(model_reservations) > 1
+                or any(r.get("business_stage") or r.get("experiment_sample") or not r.get("grounded_query_id")
+                       or not r.get("grounded_retry_of") or r.get("grounded_sequence") != 1
+                       for r in model_reservations.values())):
+            raise ProviderBudgetBlocked("Retry ledger permits only the one bound failed-query request")
         if len(search_reservations) > self.MAX_SEARCH_REQUESTS:
             raise ProviderBudgetBlocked("Provider ledger exceeds the three-request exact-job recovery allowance")
         if set(search_settlements) - set(search_reservations):
@@ -657,7 +684,8 @@ class OutreachProviderBudget:
     def reserve_search(self, provider_name: str, *, visibility_query_id: str | None = None,
                        visibility_sequence: int | None = None):
         provider = provider_name.lower()
-        if self.job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION) or self._source_locked_study() or self._final_study():
+        if (self.job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION) or self._source_locked_study()
+                or self._final_study() or self._grounded_retry()):
             raise ProviderBudgetBlocked("The exact depth continuation cannot perform new searches")
         if self.job_key.endswith(":" + EXPERIMENT_REFINEMENT_VERSION):
             raise ProviderBudgetBlocked("Refinement cannot replay discovery searches")
@@ -745,6 +773,13 @@ class OutreachProviderBudget:
         _, existing_reservations, existing_settlements, search_reservations, search_settlements = self._load_ledger()
         if model != "gpt-6-luna":
             raise ProviderBudgetBlocked("Outreach research is restricted to the bounded GPT-6 Luna model path")
+        if self._grounded_retry():
+            bound = self._grounded_retry_plan
+            if (not self._business_v3_authorized or self._inherited_provider_summary is None or not bound
+                    or business_stage is not None or experiment_sample is not None
+                    or type(grounded_sequence) is not int or grounded_sequence != 1 or len(messages) != 2
+                    or (grounded_query_id, messages[1].get("content"), messages[0].get("content")) != bound[:3]):
+                raise ProviderBudgetBlocked("Grounded retry permits only the exact previously failed query")
         if self._final_study():
             if (not self._business_v3_authorized or self._inherited_provider_summary is None or business_stage is not None):
                 raise ProviderBudgetBlocked("Final study requires an inherited budget and forbids semantic calls")
@@ -777,7 +812,8 @@ class OutreachProviderBudget:
             raise ProviderBudgetBlocked("An earlier model request has an unresolved billable outcome; reconciliation is required")
         if len(existing_reservations) >= self.model_call_limit:
             raise ProviderBudgetBlocked(f"The durable job has exhausted its {self.model_call_limit} model-call allowance")
-        output_cap = 2800 if business_stage and self._business_v3_authorized else self.MAX_OUTPUT_TOKENS_PER_CALL
+        output_cap = (self.GROUNDED_RETRY_MAX_OUTPUT_TOKENS if self._grounded_retry() else
+                      2800 if business_stage and self._business_v3_authorized else self.MAX_OUTPUT_TOKENS_PER_CALL)
         if max_output_tokens < 1 or max_output_tokens > output_cap:
             raise ProviderBudgetBlocked("Model output token cap exceeds the one-job budget")
         input_bytes = sum(len(str(message.get("content") or "").encode("utf-8")) for message in messages)
@@ -834,6 +870,7 @@ class OutreachProviderBudget:
                if grounded_query_id is not None else {}),
             **({"business_stage": business_stage} if business_stage is not None else {}),
             **({"experiment_sample": experiment_sample} if experiment_sample is not None else {}),
+            **({"grounded_retry_of": self._grounded_retry_plan[3]} if self._grounded_retry() else {}),
         })
         self.reservations.append({"sequence": sequence, "input_token_limit": self.MAX_INPUT_TOKENS_PER_CALL,
                                   "output_token_limit": max_output_tokens,

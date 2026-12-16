@@ -320,3 +320,37 @@ def test_reviewed_final_funding_is_exact_and_other_enrolments_keep_default(db):
     assert other.public_spending_summary()["configured_ceiling_usd"]==2.0
     with pytest.raises(ValueError,match="existing authorized"):
         submit_business(db,root+"-experiment-v8",{**profile(),"report_version":"business-v3-experiment-v8"})
+
+
+def test_single_grounded_recheck_inherits_only_exact_parent_funding(db, monkeypatch):
+    import json
+    from sqlalchemy import select
+    from app.integration import research_final
+    from app.integration.business_versions import EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION
+    from app.integration.durable_outreach import _admit_v3, job_table
+
+    original = profile()
+    old, new = EXPERIMENT_DEPTH_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION
+    base = "outreach-v2:inv-a:"
+    source_result = {"report_version": old, "record_id": "frozen-research"}
+    calls = []
+    monkeypatch.setattr(research_final, "validate_grounded_retry_source", calls.append)
+    _admit_v3(db, base + old, {**original, "report_version": old,
+                             "_case_budget_ceiling_usd": "3.00"}, mode="controlled")
+    update(db, base + old, status="COMPLETED", property_id=12, result=json.dumps(source_result))
+    original_job = get_job(db, base + old)
+    selector = {"report_version": new, "invitation_id": original["invitation_id"],
+                "profile_id": original["profile_id"], "submission_id": original["consent"]["submission_id"],
+                "website": original["identity"]["website"]}
+    with pytest.raises(ValueError, match="discretionary"):
+        submit_versioned(db, base + new, {**selector, "case_budget_ceiling_usd": "3.01"})
+    with pytest.raises(ValueError, match="existing authorized"):
+        submit_business(db, base + new, {**original, "report_version": new})
+    with pytest.raises(ValueError, match="does not match"):
+        submit_versioned(db, base + new, {**selector, "submission_id": "different"})
+    assert submit_versioned(db, base + new, selector)["status"] == "QUEUED"
+    assert calls == [source_result]
+    persisted = json.loads(db.scalar(select(job_table.c.profile).where(job_table.c.id == base + new)))
+    assert persisted["_case_budget_ceiling_usd"] == "3.00"
+    assert persisted["consent"] == original["consent"]
+    assert get_job(db, base + old) == original_job
