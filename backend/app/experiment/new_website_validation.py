@@ -254,12 +254,14 @@ class NewWebsiteValidationBuilder:
         }
 
     @classmethod
-    def freeze_controlled_context(cls, *, target, references, audit_id):
+    def freeze_controlled_context(cls, *, target, references, audit_id, source_only=False):
         """Use only immutable captured excerpts; do not retrieve or invent sources.
 
         This paired intervention may have fewer than five sources. It is not
         the original Princeton top-five benchmark and keeps that requirement intact.
         """
+        if source_only and references:
+            raise NewWebsiteValidationError("First-party extraction must use only the audited destination.")
         rows, seen = [], set()
         for rank, row in enumerate([target, *references[:4]], 1):
             url, content = row.get("url"), row.get("content")
@@ -274,7 +276,7 @@ class NewWebsiteValidationBuilder:
                          "retrieval_provider": "frozen_verified_website_capture",
                          "query_policy_version": "outreach-controlled-intervention/v1",
                          "content_sha256": cls._sha256(content)})
-        if len(rows) < 2:
+        if len(rows) < (1 if source_only else 2):
             raise NewWebsiteValidationError("At least one relevant verified comparison source is required.")
         return rows
 

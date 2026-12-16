@@ -154,7 +154,155 @@ def _linked_query(query, observations, competitor_pages, origin):
     return answers[:3], comparators[:1]
 
 
-def build_editorial_context(pages, queries, identity, observations, competitor_pages, *, focus_urls=(), prior_edits=()):
+# A decision can be served on a page that lacks the very wording the user needs.
+# Map common decision types to first-party downstream touchpoints, not business names.
+_BRIDGES = (
+    ("arrival", r"\b(?:wheelchair|step free|accessible|accessibility|mobility|parking|public transport|directions)\b",
+     r"\b(?:directions|location|contact|getting here|find us|getting there|visit|arrival|parking|hours)\b"),
+    ("offer selection", r"\b(?:pets?|dogs?|cats?|animals?|beginners?|children|families|dietary|gluten|vegan|"
+                        r"allerg(?:y|ies|ens?)|historic|breakfast|amenities|qualif\w*|eligib\w*)\b",
+     r"\b(?:accommodations?|lodging|guest rooms?|rooms?|suites?|stay|services?|classes|programs?|menu|"
+      r"products?|plans?|offerings?|appointments?|booking|treatments?)\b"),
+    ("purchase or scheduling", r"\b(?:appointment|appointments|purchase|book|reservation|same day|fee|fees|"
+                              r"pricing|deposit|availability|cancel\w*)\b",
+     r"\b(?:contact|appointments?|booking|reservations?|hours|services?|menu|classes|admissions?)\b"),
+)
+_CORRECTION_PROMPT = """
+This is a targeted correction of the saved earlier proposal, not a new discovery task. The previous draft
+either attached unsupported source IDs or restated policy already next to the proposed insertion. Use the
+paired decision point in this prompt: the selected first-party destination omits specific supported details
+in the captured body, and another first-party page supplies them. Select only a listed option and only
+its allowed_fact_ids. Never edit the policy page solely to repeat its own details. Append the supported
+qualifiers to the decision point, without widening who qualifies, declaring accessibility compliance,
+or turning one unit's attribute into a claim about the whole business. Copy only complete supported
+source sentences, in a clear order; a support quote may contain several sentences. Keep linked caveats
+and preceding qualifiers together. For a short source block, select two distinct exact rubric phrases
+from different factual claims even when both come from the same fact packet. Do not mention experimental
+results or rankings. If multiple evidence-backed touchpoints are offered, give distinct ranked proposals
+so a mechanical issue in one does not hide a valid alternative. If details cannot be responsibly used,
+omit the proposal. Do not rewrite an existing policy page just to reach a minimum word count.
+"""
+
+
+def _bridge_family(query):
+    text = _norm(query["text"] + " " + (query.get("intent") or ""))
+    return next(((name, target) for name, trigger, target in _BRIDGES if re.search(trigger, text)), None)
+
+
+def _decision_destination(page, section, pattern):
+    route = _norm(urlsplit(page["url"]).path)
+    label = _norm(section + " " + (page.get("title") or "") + " " + route)
+    if not re.search(pattern, label):
+        return 0
+    if re.search(r"\b(?:faq|faqs|questions|polic(?:y|ies)|statement|privacy|legal)\b", _norm(section + " " + route)):
+        return 0  # never rank a self-repeating source policy as the decision destination
+    return 2 + 2 * bool(re.search(pattern, _norm(section))) + bool(re.search(pattern, route))
+
+
+def _policy_source_match(page, query, label):
+    # A first-party accessibility statement is evidence for a mobility question,
+    # not an alternate audience for whom the actual accessibility details cease to apply.
+    question = _norm(query["text"])
+    if re.search(r"\b(?:wheelchair|step free|accessibility|accessible|mobility|access information)\b", question):
+        scoped = {**page,
+                  "url": re.sub(r"accessibility[-_/ ]+statement", "accessibility", page["url"], flags=re.I),
+                  "title": re.sub(r"\baccessibility statement\b", "accessibility", page.get("title") or "", flags=re.I)}
+        return _matches_scope(scoped, query, re.sub(r"\baccessibility statement\b", "accessibility", label, flags=re.I))
+    return _matches_scope(page, query, label)
+
+
+def _correction_packets(pages, full, query, identity, terms, freq):
+    """Aggregate complete exact neighboring policy facts, including details without query keywords."""
+    packets = []
+    bridge = _bridge_family(query)
+    if bridge and bridge[0] == "arrival" and re.search(r"\b(?:wheelchair|accessibility|accessible|mobility|step free)\b",
+                                                       _norm(query["text"])):
+        arrivals = _factual_words("step steps step-free stair stairs entrance elevator door access accessibility "
+                                  "accessible designated mobility wheelchair ramp parking")
+        terms = (terms[0] | arrivals, terms[1] | arrivals)
+    if re.search(r"\b(?:pets?|dogs?|cats?)\b", _norm(query["text"])):
+        pet = _factual_words("pet pets dog dogs cat cats animals")
+        terms = (terms[0] | pet, terms[1] | pet)
+    for page, sections in full:
+        for start, end, label, body, raw in sections:
+            if not _policy_source_match(page, query, label):
+                continue
+            spans = [sent for sent in _split(raw) if sent]
+            for i, first in enumerate(spans):
+                strength = _rank(first, terms, freq)
+                label_score = _rank(label, terms, freq)
+                core = terms[0] or terms[1]
+                if not (strength > 0 and _factual_words(first) & core or label_score > 0):
+                    continue
+                # Keep short warning/requirement clauses attached to their noun-bearing witness.
+                for j, k in ((i, i + 1), (max(i - 1, 0), i + 2), (i, i + 3), (max(i - 1, 0), i + 3)):
+                    fragment = " ".join(spans[j:k])
+                    if (not 7 <= len(fragment.split()) <= 76 or len(fragment) > 435 or fragment not in body
+                            or not fragment.endswith((".", "!", "?")) or re.search(r"@|https?://", fragment)):
+                        continue
+                    tags = [key for key, pattern in _DIMENSIONS.items() if pattern.search(fragment)]
+                    qualifiers = [other for other in spans[max(0, j - 1):j] + spans[k:k+1]
+                                  if 5 <= len(other.split()) <= 45 and _POLICY.search(other)
+                                  and _factual_words(other) & _factual_words(first)]
+                    item = (strength + label_score + min(len(fragment.split()), 38) / 8,
+                            page["id"], label, query["id"], fragment, tags, [start, end], qualifiers)
+                    if item not in packets:
+                        packets.append(item)
+    return packets
+
+
+def _bridge_options(full, packets, query, existing):
+    family = _bridge_family(query)
+    if not family or not packets:
+        return []
+    phase, pattern = family
+    witnesses = sorted(packets, key=lambda p: (-p[0], p[1], p[4]))
+    result = []
+    for page, sections in full:
+        page_body = _clean(page["text"])
+        page_url = _url(page["url"]).rstrip("/")
+        if page_url in existing:
+            continue
+        eligible = [p for p in witnesses if p[1] != page["id"] and _new_fact(p[4], page_body)]
+        if not eligible:
+            continue
+        for start, end, label, body, raw in sections:
+            priority = _decision_destination(page, label, pattern) if label else 0
+            if not (priority and _matches_scope(page, query, label) and
+                    (label == page.get("title") or label in (page.get("headings") or [])) and
+                    sum(row[2] == label for row in sections) == 1):
+                continue
+            candidates = list(_split(raw)) + [_clean(p) for p in re.split(r"\n\s*\n", raw)[:6]]
+            anchors = []
+            for anchor in dict.fromkeys(candidates):
+                if (40 <= len(anchor) <= 420 and 7 <= len(anchor.split()) <= 75 and anchor in body
+                        and page_body.count(anchor) == 1 and not re.search(r"@|https?://", anchor)):
+                    anchors.append({"id": f"A{len(anchors)}", "quote": anchor})
+                if len(anchors) == 4:
+                    break
+            if not anchors:
+                continue
+            best = []
+            bysource = Counter()
+            for packet in eligible:
+                if bysource[packet[1]] >= 7:
+                    continue
+                best.append((packet[1], packet[2], packet[4]))
+                bysource[packet[1]] += 1
+                if len(best) >= 10:
+                    break
+            result.append((40 + priority + float(min(20, eligible[0][0])) / 10,
+                           {"page_id": page["id"], "url": page["url"], "query_id": query["id"],
+                            "query": query["text"], "decision_intent": query.get("intent"), "section": label,
+                            "section_span": [start, end], "destination": _window(body, anchors), "anchors": anchors,
+                            "decision_touchpoint": phase,
+                            "evidence_gap_scope": "FIRST_PARTY_DETAIL_NOT_IN_EXACT_CAPTURED_DESTINATION_BODY",
+                            "_packet_keys": best}))
+    return result
+
+
+def build_editorial_context(pages, queries, identity, observations, competitor_pages, *, focus_urls=(),
+                            prior_edits=(), correction_diagnostics=None, preferred_query_ids=()):
     """Index all scoped bodies; send a bounded, explainably chosen exact projection."""
     origin = _origin(identity.get("website"))
     if not origin or identity.get("status") != "VERIFIED":
@@ -171,9 +319,18 @@ def build_editorial_context(pages, queries, identity, observations, competitor_p
     for old in list(prior_edits)[-6:]:
         ctx["previous_edits"].append({"id": old.get("id"), "url": old.get("page_url"),
                                       "section": old.get("section"), "copy": _text(old.get("proposed_copy"), 520)})
+    correction = correction_diagnostics is not None
+    preferred = set(preferred_query_ids)
+    if correction:
+        archived_diagnostics = _list(correction_diagnostics.get("diagnostics"))
+        ctx["prior_diagnostics"] = [{key: _text(row.get(key), 145) for key in ("option", "code")}
+                                    for row in archived_diagnostics[:8]]
     focus = {_url(url).rstrip("/") for url in focus_urls}
+    previous = {_url(edit.get("page_url")).rstrip("/") for edit in prior_edits if edit.get("page_url")}
     options, facts, eligibility = [], [], {}
     for query in queries:
+        if correction and preferred and query["id"] not in preferred:
+            continue
         terms = _termset(query, identity)
         obs, comps = _linked_query(query, observations, competitor_pages, origin)
         if not obs:
@@ -181,6 +338,11 @@ def build_editorial_context(pages, queries, identity, observations, competitor_p
         eligibility[query["id"]] = {"observations": obs, "comparison": [
             {"id": p["id"], "url": p["url"], "quote": _text(p["excerpt"], 1250),
              "linked_provider_ids": p["provider_evidence_ids"]} for p in comps]}
+        if correction:
+            packets = _correction_packets(pages, full, query, identity, terms, freq)
+            facts.extend(packets)
+            options.extend(_bridge_options(full, packets, query, previous))
+            continue
         for page, sections in full:
             for start, end, section, body, raw in sections:
                 if not _matches_scope(page, query, section):
@@ -246,7 +408,9 @@ def build_editorial_context(pages, queries, identity, observations, competitor_p
     allowed_queries = {option["query_id"] for option in ctx["options"]}
     selected_facts = {}
     counts = Counter()
-    for score, page, section, qid, sentence, tags, span, qualifiers in sorted(facts, key=lambda f: (-f[0], f[1], f[2], f[4], f[3])):
+    required = {tuple(key) for option in ctx["options"] for key in option.get("_packet_keys", [])}
+    for score, page, section, qid, sentence, tags, span, qualifiers in sorted(facts, key=lambda f: (
+            (f[1], f[2], f[4]) not in required, -f[0], f[1], f[2], f[4], f[3])):
         if qid not in allowed_queries:
             continue
         key = (page, section, sentence)
@@ -257,8 +421,12 @@ def build_editorial_context(pages, queries, identity, observations, competitor_p
             counts[qid, page] += 1
         if key in selected_facts and qid not in selected_facts[key]["eligible_query_ids"]:
             selected_facts[key]["eligible_query_ids"].append(qid)
+    coverage_packets = required
     covered = Counter()
-    for fact in sorted(selected_facts.values(), key=lambda f: len(f["eligible_query_ids"]), reverse=True):
+    for key, fact in sorted(selected_facts.items(), key=lambda pair: (
+            pair[0] not in coverage_packets, -len(pair[1]["eligible_query_ids"]))):
+        if correction and key not in coverage_packets:
+            continue
         page = fact["page_id"]
         if covered[page] >= 8:
             continue
@@ -267,6 +435,13 @@ def build_editorial_context(pages, queries, identity, observations, competitor_p
             ctx["facts"].pop()
             continue
         covered[page] += 1
+    if correction:
+        present = {(f["page_id"], f["source_section"], f["quote"]): f for f in ctx["facts"]}
+        for option in ctx["options"]:
+            packet_keys = option.pop("_packet_keys", [])
+            option["allowed_fact_ids"] = [present[tuple(key)]["id"] for key in packet_keys if tuple(key) in present
+                                          and option["query_id"] in present[tuple(key)]["eligible_query_ids"]]
+        ctx["options"] = [row for row in ctx["options"] if row["allowed_fact_ids"]]
     ctx["status"] = "ELIGIBLE" if ctx["options"] and ctx["facts"] else "INSUFFICIENT_COMPARABLE_EVIDENCE"
     return ctx
 
@@ -304,6 +479,9 @@ def _validate_proposal(proposal, context, pages, queries, observations, competit
             or any(not isinstance(key, str) for key in ids) or len(set(ids)) != len(ids)):
         raise ValueError("INVALID_SOURCE_SELECTION")
     facts = [f for f in context["facts"] if f["id"] in ids and query["id"] in f["eligible_query_ids"]]
+    allowed_ids = option.get("allowed_fact_ids")
+    if allowed_ids is not None and (not set(ids) <= set(allowed_ids) or operation != "insert_after"):
+        raise ValueError("FACT_NOT_ASSIGNED_TO_DECISION_TOUCHPOINT")
     if len(facts) != len(ids):
         raise ValueError("UNBOUND_OR_QUERY_MISMATCHED_FACT")
     if not any(_new_fact(f["quote"], section) for f in facts):
@@ -332,7 +510,9 @@ def _validate_proposal(proposal, context, pages, queries, observations, competit
         if _contains(rest, sentence):
             raise ValueError("DUPLICATED_DESTINATION_COPY")
         if re.search(r"\d", sentence) or _RISKY.search(sentence) or _POLICY.search(sentence):
-            if not any(_norm(sentence) == _norm(quoted) for quoted in quotes):
+            if not any(_norm(sentence) == _norm(quoted) or
+                       (allowed_ids is not None and any(_norm(sentence) == _norm(s) for s in _split(quoted)))
+                       for quoted in quotes):
                 raise ValueError("NUMBERS_OR_POLICIES_REQUIRE_VERBATIM_SOURCE")
         elif not any(_factual_words(sentence) <= _factual_words(quoted) for quoted in quotes):
             # Do not let a vocabulary envelope merge one source's service and another's condition.
@@ -373,6 +553,8 @@ def _validate_proposal(proposal, context, pages, queries, observations, competit
         seen[fact_id] += 1
         measurements.append({"id": f"{fact_id}:{seen[fact_id]}", "fact_id": fact_id, "page_id": fact["page_id"], "quote": fact["quote"], "criterion": criterion,
                              "dimensions": fact["dimensions"]})
+    if allowed_ids is not None and any(m["page_id"] == target["id"] for m in measurements):
+        raise ValueError("ACCURACY_RUBRIC_MUST_MEASURE_INDEPENDENT_DESTINATION_GAP")
     if len(measurements) < 2:
         raise ValueError("INSUFFICIENT_FACT_ACCURACY_RUBRIC")
     if not any(not _contains(section, m["criterion"]) for m in measurements):
@@ -412,10 +594,13 @@ def _validate_proposal(proposal, context, pages, queries, observations, competit
 
 
 def select_editorial_candidates(pages, queries, identity, observations, competitor_pages, *, provider,
-                                budget, store, job_key, focus_urls=(), prior_edits=()):
+                                budget, store, job_key, focus_urls=(), prior_edits=(), correction_diagnostics=None,
+                                preferred_query_ids=()):
     """Return (findings, candidate edits, trace). Never modify the report or rerun an old experiment."""
     payload = build_editorial_context(pages, queries, identity, observations, competitor_pages,
-                                      focus_urls=focus_urls, prior_edits=prior_edits)
+                                      focus_urls=focus_urls, prior_edits=prior_edits,
+                                      correction_diagnostics=correction_diagnostics,
+                                      preferred_query_ids=preferred_query_ids)
     trace = {"status": "INCOMPLETE", "coverage": payload.get("coverage", []), "diagnostics": [],
              "options_considered": len(payload["options"]), "first_party_passages_supplied": len(payload["facts"])}
     if payload["status"] != "ELIGIBLE":
@@ -431,7 +616,7 @@ def select_editorial_candidates(pages, queries, identity, observations, competit
         return [], [], trace
     budget.authorize_business_v3()
     raw, reason = run_stage("analysis", payload, provider=provider, budget=budget, store=store, job_key=job_key,
-                            instructions=_INSTRUCTIONS)
+                            instructions=_INSTRUCTIONS + (_CORRECTION_PROMPT if correction_diagnostics is not None else ""))
     if reason or not raw:
         trace["reason"] = reason or "No structured editorial response."
         return [], [], trace

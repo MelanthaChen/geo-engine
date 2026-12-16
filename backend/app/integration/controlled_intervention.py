@@ -6,7 +6,9 @@ import json
 import re
 from types import SimpleNamespace
 
-from app.experiment.experiment_service import CONTROLLED_INTERVENTION_DATASET, ExperimentService
+from app.experiment.experiment_service import (
+    CONTROLLED_INTERVENTION_DATASET, SOURCE_ONLY_INTERVENTION_DATASET, ExperimentService,
+)
 from app.experiment.new_website_validation import NewWebsiteValidationBuilder, NewWebsiteValidationError
 from app.experiment.token_usage_profiler import ProviderBudgetBlocked
 from app.ge.geo_rewriter import RewriteArtifact
@@ -178,7 +180,7 @@ def bind_selected_intervention(report, certificate):
     return True
 
 
-def build_plan(report, audit, *, job_key, strict=False):
+def build_plan(report, audit, *, job_key, strict=False, source_only=False):
     """Freeze one exact tested edit and its same-query observed comparison corpus."""
     from app.integration.visibility_quality import _host, _url
 
@@ -212,8 +214,8 @@ def build_plan(report, audit, *, job_key, strict=False):
             exact_obs = {row["source_id"] for row in observations if row.get("query_id") == query_id}
             if not exact_obs.intersection(edit.get("related_observation_ids") or []):
                 continue
-            references = _linked_refs(report, query, exact_obs, host)
-            if not references:
+            references = [] if source_only else _linked_refs(report, query, exact_obs, host)
+            if not references and not source_only:
                 continue
             original, treatment = copy
             target = {"evidence_id": page["id"], "url": url, "title": page.get("title") or url,
@@ -221,7 +223,7 @@ def build_plan(report, audit, *, job_key, strict=False):
                       "captured_at": page["captured_at"]}
             try:
                 documents = NewWebsiteValidationBuilder.freeze_controlled_context(
-                    target=target, references=references, audit_id=audit.id,
+                    target=target, references=references, audit_id=audit.id, source_only=source_only,
                 )
             except NewWebsiteValidationError:
                 continue
@@ -231,6 +233,8 @@ def build_plan(report, audit, *, job_key, strict=False):
                     "recommendation_id": edit["id"], "documents": documents,
                     "original_sha256": _hash(original), "treatment": treatment.document,
                     "treatment_sha256": _hash(treatment.document), "rewrite_plan": treatment.plan}
+            if source_only:
+                plan["source_only"] = True
             builder = PromptBuilder()
             retrieved = ExperimentService._documents_from_uploaded_entry({"documents": documents})
             plan["prompts"] = {condition: builder.build(
@@ -312,9 +316,10 @@ def _experiment(service, plan, plan_sha, audit):
     from app.models.experiment import Experiment
 
     name = "Outreach controlled GEO " + plan_sha
+    dataset = SOURCE_ONLY_INTERVENTION_DATASET if plan.get("source_only") is True else CONTROLLED_INTERVENTION_DATASET
     repository = service.repository
     candidates = repository.db.query(Experiment).filter(Experiment.property_id == audit.property_id,
-                        Experiment.name == name, Experiment.dataset_name == CONTROLLED_INTERVENTION_DATASET).all()
+                        Experiment.name == name, Experiment.dataset_name == dataset).all()
     if len(candidates) > 1:
         raise ValueError("Duplicate controlled experiment bindings, no provider call made.")
     if candidates:
@@ -326,7 +331,7 @@ def _experiment(service, plan, plan_sha, audit):
         return result
     return service.create_experiment(
         property_id=audit.property_id, name=name, description=f"Immutable evidence plan {plan_sha}.",
-        provider="chatgpt", llm_model=MODEL, dataset_name=CONTROLLED_INTERVENTION_DATASET,
+        provider="chatgpt", llm_model=MODEL, dataset_name=dataset,
         dataset_documents=[{"query": plan["query_text"], **doc} for doc in plan["documents"]],
         strategies=["original", "controlled_edit"], metrics=["citation_count", "pawc", "visibility_score"],
         number_of_queries=1, random_seed=42, temperature=SETTINGS["temperature"], repetitions_per_context=2,
@@ -346,7 +351,8 @@ def run_controlled_intervention(db, report, audit, *, store, job_key, budget, pr
     if frozen_plan is not None:
         if (not candidate_slot or frozen_plan.get("job_key") != job_key or frozen_plan.get("audit_id") != audit.id
                 or frozen_plan.get("recommendation_id") != candidate_slot
-                or frozen_plan.get("model") != MODEL or frozen_plan.get("settings") != SETTINGS):
+                or frozen_plan.get("model") != MODEL or frozen_plan.get("settings") != SETTINGS
+                or (frozen_plan.get("source_only") is True and len(frozen_plan.get("documents") or []) != 1)):
             raise ProviderBudgetBlocked("The candidate is not part of its exact controlled study.")
         plan = frozen_plan
     else:

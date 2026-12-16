@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from decimal import Decimal, ROUND_UP
 
-from app.integration.business_versions import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_REFINEMENT_VERSION
+from app.integration.business_versions import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION, EXPERIMENT_REFINEMENT_VERSION
 from app.integration.semantic_research import _exact, _fingerprint
 
 
@@ -54,7 +54,7 @@ def _publish_edit_evidence(report, captures, edits):
     available = {p["id"]: p for p in captures}
     listing = {p["id"]: p for p in report["pages"]}
     for edit in edits:
-        for source in edit.get("source_passages") or []:
+        for source in [*(edit.get("source_passages") or []), *(edit.get("measurement_facts") or [])]:
             page_id, quote = source.get("page_id"), source.get("quote")
             captured = available.get(page_id)
             if not captured or not quote or not _exact(captured["text"], quote):
@@ -75,8 +75,10 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
     from app.providers import ProviderManager
 
     report = deepcopy(prior.get("report_evidence") or {})
-    if (not job_key.endswith(":" + EXPERIMENT_DEPTH_VERSION)
-            or prior.get("report_version") != EXPERIMENT_REFINEMENT_VERSION
+    correcting = job_key.endswith(":" + EXPERIMENT_DEPTH_RETRY_VERSION)
+    predecessor = EXPERIMENT_DEPTH_VERSION if correcting else EXPERIMENT_REFINEMENT_VERSION
+    if (not job_key.endswith(":" + (EXPERIMENT_DEPTH_RETRY_VERSION if correcting else EXPERIMENT_DEPTH_VERSION))
+            or prior.get("report_version") != predecessor
             or not prior.get("record_id") or store.get_record(prior["record_id"]) != prior
             or report.get("controlled_intervention", {}).get("status") != "COMPLETE"
             or report.get("quality", {}).get("status") != "READY_FOR_ADMIN_REVIEW"):
@@ -94,11 +96,16 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
         or old.get("url") != indexes.get(old["id"], {}).get("url") for old in report["pages"]
     )):
         raise ValueError("A prior website capture changed; extended study did not run")
+    previous_depth = deepcopy(report.get("deep_study") or {})
+    if correcting and (previous_depth.get("status") != "PARTIAL" or previous_depth.get("new_candidate_ids")
+            or previous_depth.get("evaluations") or not previous_depth.get("editorial", {}).get("plan_id")
+            or previous_depth.get("expanded_discovery", {}).get("status") != "COMPLETE"):
+        raise ValueError("Correction requires previously measured intents but no accepted or tested new candidate")
     existing = report.get("recommendations") or []
     projection_id = "outreach-depth-budget:" + job_key
     checkpoint = store.get_record(projection_id)
     if checkpoint is None:
-        projection = budget_projection(budget)
+        projection = budget_projection(budget, discovery_count=0 if correcting else 2)
         checkpoint = {"record_id": projection_id, "source": prior["record_id"], "projection": projection}
         store.append("outreach_depth_budget", checkpoint)
         if store.get_record(projection_id) != checkpoint:
@@ -112,13 +119,17 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
         "captured_characters_available": sum(len(page["text"]) for page in captures),
         "new_candidate_ids": [], "evaluations": [],
         "limitations": ["New search placements and controlled answer samples are separate from public-platform ranking."],
+        **({"editorial_predecessor": previous_depth["editorial"],
+            "expanded_discovery": previous_depth["expanded_discovery"],
+            "corrected_consumer_touchpoints": True} if correcting else {}),
     }
     if not projection["scope_fits"]:
         depth["limitations"].append("The complete proposed study did not fit the approved cumulative ceiling; no new calls were issued.")
         return report
 
     # The API placeholders and original measurements remain byte-for-byte intact in the report.
-    expanded = expand_discovery(deepcopy(report), discovery, store=store, job_key=job_key, budget=budget)
+    expanded = (previous_depth["expanded_discovery"] if correcting else
+                expand_discovery(deepcopy(report), discovery, store=store, job_key=job_key, budget=budget))
     depth["expanded_discovery"] = expanded
     raw_queries = _merge_by_id(report["queries"], expanded.get("queries") or [])
     extra_observations = expanded.get("observations") or []
@@ -140,6 +151,8 @@ def extend_business_study(prior, discovery, *, db, audit, store, job_key, budget
             captures, raw_queries, identity, observations, compared_pages,
             provider=ProviderManager.get_provider("chatgpt"), budget=budget, store=store, job_key=job_key,
             prior_edits=existing,
+            **({"correction_diagnostics": previous_depth["editorial"],
+                "preferred_query_ids": [q["id"] for q in expanded.get("queries") or []]} if correcting else {}),
         )
         if not budget.has_unsettled_provider():
             selection = {"record_id": editorial_id, "binding": editorial_binding,

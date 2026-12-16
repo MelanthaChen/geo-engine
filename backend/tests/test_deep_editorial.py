@@ -137,3 +137,83 @@ def test_adjacent_policy_is_not_lost_when_copying_service_to_another_page():
     (_, edits, trace), _ = run(editorial_data(), pages, queries, identity, obs, comps)
     assert not edits
     assert trace["diagnostics"][0]["code"] == "OMITS_FIRST_PARTY_POLICY_QUALIFIER"
+
+
+def correction_fixture():
+    pages, _, identity, obs, _ = fixtures()
+    base = pages[0]
+    old_text = "Select an available service package at the center and compare the standard classroom offering."
+    policy = ("The center welcomes one assistance dog at the west entrance for this scheduled service. "
+              "Assistance dogs must remain with their handlers for the entire visit, including during the scheduled lesson.")
+    wrong = "Corporate guests can bring pets to the annual awards dinner in the private event area."
+    pages = [
+        {**base, "id": "p1", "headings": ["Services"], "title": "Services", "url": "https://craft.example.org/services",
+         "text": old_text, "sections": [{"heading": "Services", "text": old_text}]},
+        {**base, "id": "p2", "headings": ["Booking policy"], "title": "FAQ", "url": "https://craft.example.org/faq",
+         "text": policy, "sections": [{"heading": "Booking policy", "text": policy}]},
+        {**base, "id": "p3", "headings": ["Corporate events"], "title": "Events",
+         "url": "https://craft.example.org/corporate-events",
+         "text": wrong, "sections": [{"heading": "Corporate events", "text": wrong}]},
+    ]
+    q = {"id": "q1", "category": "service", "intent": "find classes that welcome assistance dogs",
+         "text": "Which places nearby offer services for visitors with assistance dogs?"}
+    return (pages, [q], identity, obs, []), old_text, policy
+
+
+def test_diagnostic_repair_moves_exact_policy_to_relevant_section_without_keyword_match():
+    args, anchor, policy = correction_fixture()
+    archive = {"diagnostics": [{"proposal": 0, "code": "UNBOUND_OR_QUERY_MISMATCHED_FACT"}]}
+    context = build_editorial_context(*args, correction_diagnostics=archive, preferred_query_ids=["q1"])
+    assert context["prior_diagnostics"][0]["code"] == "UNBOUND_OR_QUERY_MISMATCHED_FACT"
+    assert [o["page_id"] for o in context["options"]] == ["p1"]
+    option = context["options"][0]
+    assert option["anchors"][0]["quote"] == anchor
+    assert option["decision_touchpoint"] == "offer selection"
+    assert set(option["allowed_fact_ids"]) == {f["id"] for f in context["facts"]}
+    assert all(f["page_id"] == "p2" for f in context["facts"])
+    packet = next(f for f in context["facts"] if f["quote"] == policy)
+    def model(stage, payload, **kwargs):
+        assert "targeted correction" in kwargs["instructions"]
+        assert payload["options"][0]["allowed_fact_ids"]
+        return {"proposals": [{"option": option["id"], "anchor": "A0", "operation": "insert_after",
+            "facts": [packet["id"]], "copy": policy,
+            "measurement_facts": [
+                {"fact": packet["id"], "criterion": "one assistance dog at the west entrance"},
+                {"fact": packet["id"], "criterion": "must remain with their handlers for the entire visit"},
+            ], "observation": "The services section lists a package, not the assistance-dog conditions.",
+            "decision": "Tell visitors which entrance applies and whether their dog must remain with them.",
+            "rationale": "Put the exact policy at the point of choosing services without changing its scope.",
+            "comparison_detail": "", "priority": "High", "effort": "One paragraph",
+            "scores": {"intent": 3, "usefulness": 3, "placement": 3}}]}, None
+    (_, edits, trace), stage = run(model, *args, correction_diagnostics=archive, preferred_query_ids=["q1"])
+    assert stage.call_count == 1
+    assert edits, trace
+    assert not edits[0]["controlled_candidate_eligible"]
+    assert edits[0]["source_passages"][0]["page_id"] == "p2"
+    assert len(edits[0]["measurement_facts"]) == 2
+
+
+def test_no_repair_when_policy_is_already_in_destination_body():
+    (pages, queries, identity, obs, comps), _, policy = correction_fixture()
+    pages[0]["text"] += "\n\n" + policy
+    # Full-body duplicate must block even when absent from the originally suggested section.
+    assert not build_editorial_context(pages, queries, identity, obs, comps, correction_diagnostics={})["options"]
+
+
+def test_generic_arrival_destination_draws_from_access_information_without_claiming_compliance():
+    (pages, queries, identity, obs, comps), _, _ = correction_fixture()
+    info = ("The south entrance has a step-free approach from the loading area. "
+            "There are two steps before the reception desk and no designated accessible parking spaces.")
+    pages[0].update(url="https://craft.example.org/contact", title="Getting here", headings=["Directions"],
+                    text="Follow Charter Road west and turn into the loading area beside the red building.",
+                    sections=[{"heading": "Directions",
+                               "text": "Follow Charter Road west and turn into the loading area beside the red building."}])
+    pages[1].update(url="https://craft.example.org/accessibility", title="Accessibility statement",
+                    headings=["Access information"], text=info,
+                    sections=[{"heading": "Access information", "text": info}])
+    queries[0].update(text="Which places around Clayton have clear wheelchair access information?",
+                      intent="wheelchair access information")
+    result = build_editorial_context(pages, queries, identity, obs, comps, correction_diagnostics={})
+    assert result["options"][0]["decision_touchpoint"] == "arrival"
+    assert result["options"][0]["page_id"] == "p1"
+    assert any(f["quote"] == info for f in result["facts"])

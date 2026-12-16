@@ -28,6 +28,8 @@ CUSTOM_BENCHMARK_QUERIES = [
 
 PAPER_MODE_SEED_COUNT = 5
 CONTROLLED_INTERVENTION_DATASET = 'outreach_controlled_intervention_v1'
+SOURCE_ONLY_INTERVENTION_DATASET = 'outreach_first_party_information_v1'
+CONTROLLED_DATASETS = {CONTROLLED_INTERVENTION_DATASET, SOURCE_ONLY_INTERVENTION_DATASET}
 
 
 class ExperimentService:
@@ -105,7 +107,7 @@ class ExperimentService:
         repetitions_per_context: int = 5,
     ) -> Experiment:
         strategies = self._normalize_strategies(strategies)
-        if dataset_name == CONTROLLED_INTERVENTION_DATASET:
+        if dataset_name in CONTROLLED_DATASETS:
             if strategies != ["original", "controlled_edit"] or repetitions_per_context != 2:
                 raise ValueError("Controlled experiments require exactly two planned samples per fixed arm.")
         else:
@@ -142,7 +144,7 @@ class ExperimentService:
 
         if not experiment:
             raise ValueError(f"Experiment {experiment_id} not found")
-        if experiment.dataset_name == CONTROLLED_INTERVENTION_DATASET:
+        if experiment.dataset_name in CONTROLLED_DATASETS:
             raise ValueError("Controlled intervention runs require the consent-bound, frozen experiment executor.")
 
         strategies = json.loads(experiment.strategies_json or "[]")
@@ -330,8 +332,8 @@ class ExperimentService:
             return self._build_uploaded_dataset_entries(
                 number_of_queries,
                 dataset_documents,
-                minimum_documents=(2 if dataset_name == CONTROLLED_INTERVENTION_DATASET
-                                   else GenerativeEngineService.PAPER_TOP_K),
+                minimum_documents=({CONTROLLED_INTERVENTION_DATASET: 2, SOURCE_ONLY_INTERVENTION_DATASET: 1}
+                                   .get(dataset_name, GenerativeEngineService.PAPER_TOP_K)),
             )
 
         if dataset_name == "geo_bench":

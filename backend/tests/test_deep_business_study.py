@@ -128,3 +128,59 @@ def test_competitor_quote_cannot_validate_target_fact():
     assert score["target_position"] == 1
     assert score["fact_quote_support"] == score["required_fact_coverage"] == 0
     assert depth._score("nothing structured", plan=plan, arm="original") is None
+
+
+def test_exact_continuation_uses_one_destination_and_never_scores_rank_or_searches():
+    from app.experiment.experiment_service import ExperimentService, SOURCE_ONLY_INTERVENTION_DATASET
+    from app.models.experiment import Experiment
+    from app.storage.experiment_repository import ExperimentRepository
+
+    key = "outreach-v2:inv-depth:business-v3-experiment-v6"
+    d = create_engine("sqlite://")
+    Base.metadata.create_all(d)
+    with Session(d) as db:
+        audit, parent = setup(db)
+        parent["identity"]["business_name"] = "Sample Inn"
+        parent["competitor_evidence"] = []
+        parent["visibility"]["observations"][0]["platform_id"] = "exa"
+        text = "Guests can reserve private tables for an early breakfast"
+        source = {"id": "faq", "text": text + ". Please call ahead to reserve."}
+        candidate = parent["recommendations"][0]
+        candidate.update(controlled_candidate_eligible=False, proposed_copy=QUOTE + " " + text +
+                         ". Guests should call ahead to reserve and check the current plan before arriving.",
+                         evidence_ids=[*candidate["evidence_ids"], "faq"],
+                         measurement_facts=[{"id": "early", "page_id": "faq", "quote": text, "criterion": text}])
+        discovery = {"identity": parent["identity"], "pages": [{**parent["pages"][0], "text": QUOTE}, source]}
+        parent_before = deepcopy(parent)
+        class SourceProvider:
+            def __init__(self):
+                self.prompts = []
+            def run_controlled_experiment_sample(self, *, prompt, **kw):
+                self.prompts.append(prompt)
+                quotes = [{"source":1, "quote":text}] if text in prompt else []
+                answer = json.dumps({"detail_quotes":quotes})
+                return {"id": f"sample-{len(self.prompts)}", "model": kw["model"], "created": 1797444000,
+                        "choices": [{"finish_reason": "stop", "message": {"content": answer}}],
+                        "usage": {"prompt_tokens": 250, "completion_tokens": 100}}
+        store, provider = MemoryStore(), SourceProvider()
+        ledger = OutreachProviderBudget(store, key)
+        ledger._inherited_provider_summary = {"reserved_or_accounted_usd": 1.865}
+        ledger.authorize_business_v3()
+        with pytest.raises(ProviderBudgetBlocked, match="cannot perform new searches"):
+            ledger.reserve_search("exa", visibility_query_id="old", visibility_sequence=1)
+        with pytest.raises(ProviderBudgetBlocked, match="allows one funded analysis"):
+            ledger.reserve_model("gpt-6-luna", [], 100, grounded_query_id="q", grounded_sequence=1)
+        kwargs = dict(db=db, audit=audit, job_key=key, store=store, budget=ledger, provider=provider)
+        result, = depth.evaluate_candidates(parent, discovery, [candidate], {}, **kwargs)
+        assert result["status"] == "COMPLETE" and result["protocol"] == depth.SOURCE_ONLY_PROTOCOL
+        assert result["references"] == [] and result["mode"] == "source_only_fact_extraction"
+        assert "target_position" not in result["metric_definitions"]
+        assert [pair["required_fact_coverage"] for pair in result["paired_deltas"]] == [1, 1]
+        assert provider.prompts[0].replace(QUOTE, candidate["proposed_copy"]) == provider.prompts[1]
+        assert text not in provider.prompts[0] and "ranking task" in provider.prompts[0]
+        assert depth.evaluate_candidates(parent, discovery, [candidate], {}, **kwargs) == [result]
+        assert len(provider.prompts) == 4 and parent == parent_before
+        exp = db.get(Experiment, result["experiment_id"])
+        assert exp.dataset_name == SOURCE_ONLY_INTERVENTION_DATASET
+        with pytest.raises(ValueError, match="consent-bound"):
+            ExperimentService(ExperimentRepository(db), ge_service=object()).execute_experiment(exp.id)

@@ -247,3 +247,26 @@ def test_extended_study_inherits_every_settled_revision_once_and_bounds_new_work
     monkeypatch.setenv("GEO_OUTREACH_BUSINESS_V3_BUDGET_USD", "1.85")
     b.authorize_business_v3()
     assert not budget_projection(b)["scope_fits"]
+
+
+def test_corrected_depth_has_exact_v5_predecessor_and_keeps_entire_prior_budget(db):
+    from app.experiment.token_usage_profiler import OutreachProviderBudget, ProviderBudgetBlocked
+    from app.integration.durable_outreach import DurableStore
+    key = "outreach-v2:inv-a:business-v3"
+    v1, v2, v3, v4, v5, v6 = [key + "-experiment-v" + str(i) for i in range(1, 7)]
+    store = DurableStore(db)
+    for previous, cost in zip((key, v1, v2, v3, v4, v5), (1.52,.326,.0007,.001,.0016,.015)):
+        for event in ("reserve", "settle"):
+            er = {"record_id": f"outreach-budget:{previous}:model:1:{event}", "job_key": previous,
+                  "event": event + "_model", "sequence": 1, "model": "gpt-6-luna", "business_stage": "analysis"}
+            er["worst_case_cost_usd" if event == "reserve" else "actual_cost_usd"] = cost
+            store.append("outreach_provider_budget", er)
+    budget = OutreachProviderBudget(store,v6)
+    with pytest.raises(ProviderBudgetBlocked, match="exact extended"):
+        budget.inherit_business_checkpoint(v4, refinement_source_key=v4)
+    budget.inherit_business_checkpoint(v5, refinement_source_key=v4, analysis_source_key=v3,
+                                       paired_source_key=v2, pilot_source_key=v1, legacy_source_key=key)
+    budget.authorize_business_v3()
+    assert budget.committed_and_reserved_cost == pytest.approx(1.8643)
+    with pytest.raises(ValueError, match="existing authorized"):
+        submit_business(db, v6, {**profile(), "report_version": "business-v3-experiment-v6"})

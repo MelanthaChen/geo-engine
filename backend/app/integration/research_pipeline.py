@@ -552,7 +552,7 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
     from app.experiment.token_usage_profiler import active_outreach_budget
     from app.integration.business_versions import (
         BUSINESS_VERSIONS, EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_BUSINESS_VERSIONS,
-        EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION,
+        EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION,
         business_checkpoint_predecessor,
     )
     from app.integration.visibility_quality import measure_report_visibility
@@ -576,13 +576,13 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
                 or prior.get("source_profile_id") != imported["source_profile_id"]
                 or prior.get("property_id") != audit.property_id or prior.get("consent_evidence") != bound):
             raise ResearchPipelineBlocked("Legacy baseline does not match the exact business and consent.")
-    if report_version in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION} and source_checkpoint is None:
+    if report_version in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION} and source_checkpoint is None:
         raise ResearchPipelineBlocked("Refinement requires a completed comparison and saved analysis.")
     paired_checkpoint = (source_checkpoint or {}).get("paired_source") or source_checkpoint
     preserved = (_checked_paired_parent(store, paired_checkpoint)
                  if source_checkpoint is not None and report_version in {
-                     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION} else None)
-    if report_version in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION}:
+                     EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION} else None)
+    if report_version in {EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}:
         sealed = paired_checkpoint["result"]
         if (prior["report_evidence"].get("controlled_intervention") != preserved
                 or any(sealed.get(k) != prior.get(k) for k in (
@@ -603,7 +603,7 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
                 or not isinstance(payload, dict)):
             raise ResearchPipelineBlocked("Saved experimental input does not match the exact research job.")
         report = deepcopy(payload)
-    elif report_version == EXPERIMENT_DEPTH_VERSION:
+    elif report_version in {EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION}:
         from app.integration.research_depth import extend_business_study
 
         report = extend_business_study(
@@ -638,7 +638,7 @@ def _business_research_result(adapter, imported, profile, source_version, audit,
         intervention = preserved if preserved is not None else run_controlled_intervention(
             adapter.db, report, audit, store=store, job_key=job_key, budget=budget,
         )
-        if (report_version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION} and intervention["status"] == "COMPLETE"
+        if (report_version in {EXPERIMENT_BUSINESS_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_DEPTH_RETRY_VERSION} and intervention["status"] == "COMPLETE"
                 and not bind_selected_intervention(report, intervention)):
             raise ResearchPipelineBlocked("Measured intervention did not match a validated recommendation revision.")
         report["controlled_intervention"] = intervention
